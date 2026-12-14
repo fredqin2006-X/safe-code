@@ -217,6 +217,8 @@ class SafeCodeApiTest(unittest.TestCase):
 
     def test_resuming_an_active_turn_uses_the_existing_queue_slot(self):
         handler = object.__new__(server.PublicHandler)
+        handler.path = '/v1/messages'
+        handler.headers = {}
         handler.digest = self.digests[0]
         handler.platform = 'macos'
         handler.device = {'id': 'fixture-device'}
