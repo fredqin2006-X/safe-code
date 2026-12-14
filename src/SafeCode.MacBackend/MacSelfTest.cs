@@ -1307,7 +1307,7 @@ internal static class MacSelfTest
                     if((int)result.StatusCode!=expected)
                         throw new Exception($"桌面权限模式转发返回 {(int)result.StatusCode}，预期 {expected}。");
                 }
-                foreach (var mode in new[]{"default","plan","acceptEdits","dontAsk","auto","unsupported"})
+                foreach (var mode in new[]{"default","plan","acceptEdits","dontAsk","bypassPermissions","auto","unsupported"})
                 {
                     DesktopKeyAccess.WriteProfileFile(sessionFile,JsonSerializer.SerializeToUtf8Bytes(new {cliSessionId=cliId,permissionMode=mode}));
                     await CheckStatus(mode switch {"dontAsk"=>409,"auto"=>503,"unsupported"=>400,_=>200});
@@ -1329,7 +1329,7 @@ internal static class MacSelfTest
                 File.Delete(sessionFile);
                 await CheckStatus(200);
             }
-            if(!modeRequests.SequenceEqual(new[]{"default","plan","acceptEdits","dontAsk","plan","default","native"}))
+            if(!modeRequests.SequenceEqual(new[]{"default","plan","acceptEdits","dontAsk","bypassPermissions","plan","default","native"}))
                 throw new Exception("同一会话切换权限时发送到了错误的网关入口。");
             Console.WriteLine("MAC_SESSION_MODE_SWITCH_AND_OLD_GATEWAY_OK");
             Console.WriteLine("DESKTOP_SESSION_MODE_WAITED_FOR_NEW_AND_INCOMPLETE_RECORDS_OK");

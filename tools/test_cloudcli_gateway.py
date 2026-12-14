@@ -45,6 +45,7 @@ DESKTOP_TOKEN = 'desktop-local-fixture-token'
 MODEL = 'claude-haiku-5-5'
 CLIENT_ID = 'a' * 20
 CLOUD_SESSION = 'app-cloudcli-fixture-session'
+CLAUDE_SESSION = 'b2000000-0000-4000-8000-000000000001'
 
 
 def shown(parts):
@@ -110,6 +111,8 @@ class CloudAgentFixture(BaseHTTPRequestHandler):
             else:
                 self.send_json({}, 404)
             return
+        if self.path == f'/api/providers/sessions/{CLOUD_SESSION}/provider-id':
+            return self.send_json({'data': {'sessionId': CLAUDE_SESSION}})
         if (self.path.startswith('/api/projects') and getattr(self.server, 'reject_web_token', None)
                 and self.headers.get('Authorization') == 'Bearer '+self.server.reject_web_token):
             return self.send_json({'error':'Invalid or expired token'},401)
@@ -520,7 +523,7 @@ class CloudCLIStreamTests(unittest.TestCase):
 
     def test_open_sse_sends_idle_ping_without_starting_or_finishing_a_message(self):
         from unittest.mock import Mock
-        handler = Mock()
+        handler = Mock(headers={})
         finished = threading.Event()
         with patch.object(gateway.time, 'monotonic', return_value=100) as clock:
             stream = gateway.CloudCliMessagesStream(handler, MODEL)
@@ -550,6 +553,25 @@ class CloudCLIStreamTests(unittest.TestCase):
             self.consume(frames)
         self.assertEqual(completed.exception.value[0], CLOUD_SESSION)
         self.assertTrue(any('Finished.' in part.get('text', '') for part in completed.exception.value[1]))
+
+    def test_acp_background_heartbeat_keeps_context_and_stream_open(self):
+        from unittest.mock import Mock
+        handler = Mock(headers={'anthropic-version': gateway.ACP_COMPAT_VERSION_HEADER})
+        budget = {'used': 197757, 'total': 160000, 'contextWindowReported': False}
+        with patch.object(gateway.time, 'monotonic', return_value=100) as clock:
+            stream = gateway.CloudCliMessagesStream(handler, MODEL)
+            stream.text('Foreground')
+            progress = gateway.CloudCliProgress(stream, None)
+            progress.report_context_budget(budget)
+            self.assertEqual(progress.context_budget, budget)
+            stream.background_budget = lambda: progress.context_budget
+            clock.return_value = 1000
+            stream.ping_if_idle(threading.Event())
+            kind, frame = handler.send_sse.call_args.args
+        self.assertEqual(kind, 'message_delta')
+        self.assertIsNone(frame['delta']['stop_reason'])
+        self.assertEqual(frame['usage']['safecode_context'], budget)
+        self.assertIs(frame['usage']['safecode_background'], True)
 
     def test_unacknowledged_dispatch_still_has_a_startup_timeout(self):
         frames = [(60, None), (119, {'type': 'status', 'message': 'keepalive'}), (121, None)]
@@ -836,6 +858,123 @@ class CloudCLIStreamTests(unittest.TestCase):
                 self.assertEqual(progress.tasks, {'first': 'completed', 'second': 'completed'})
                 self.assertNotIn('后台任务仍在运行', text)
 
+    def test_background_socket_loss_resubscribes_without_ending_the_turn(self):
+        from websocket import WebSocketTimeoutException
+
+        class QuietSocket(ChatSocketFixture):
+            def recv_data(self, *, control_frame):
+                frame = super().recv_data(control_frame=control_frame)
+                if not frame[1]:
+                    raise WebSocketTimeoutException()
+                return frame
+
+        def event(kind, **fields):
+            return {'kind': kind, 'sessionId': CLOUD_SESSION, **fields}
+
+        progress = gateway.CloudCliProgress(None, None, model=MODEL)
+        original = ChatSocketFixture(None, [
+            event('text', role='assistant', content='Foreground', seq=8),
+            event('complete', exitCode=0, seq=9),
+        ])
+        active = iter([True, True, False, False])
+        source = gateway.CloudCliSocketEvents(original, CLOUD_SESSION,
+                                             background_state=lambda: next(active), progress=progress)
+        resumed = QuietSocket(None, [
+            event('chat_subscribed', isProcessing=False, lastSeq=10),
+            event('text', role='assistant', content='Recovered live progress', seq=11),
+        ])
+        cursors = []
+
+        def reconnect(seq):
+            cursors.append(seq)
+            return resumed
+
+        source.reconnect = reconnect
+        source.background_history = lambda _: [
+            {'id': 'missed', 'text': 'Missed while disconnected'},
+            {'id': 'live', 'text': 'Recovered live progress'},
+        ]
+        with patch.object(source, 'BACKGROUND_QUIET_SECONDS', 0), self.assertRaises(StopIteration) as result:
+            next(gateway.cloudcli_events(source, progress))
+        text = shown(result.exception.value[1])
+        self.assertEqual(cursors, [9])
+        self.assertIn('Foreground', text)
+        self.assertIn('Missed while disconnected', text)
+        self.assertEqual(text.count('Recovered live progress'), 1)
+        self.assertTrue(source.followup_drained)
+
+    def test_background_auto_compaction_keeps_streaming_until_a_real_user_message(self):
+        from unittest.mock import Mock
+
+        def frame(kind, **fields):
+            return {'kind': kind, 'sessionId': CLOUD_SESSION, **fields}
+
+        handler = Mock(headers={'anthropic-version': gateway.ACP_COMPAT_VERSION_HEADER})
+        progress = gateway.CloudCliProgress(gateway.CloudCliMessagesStream(handler, MODEL), None, model=MODEL)
+        frames = [
+            frame('task_status', taskId='build', status='running'),
+            frame('task_status', taskId='build', status='completed'),
+            frame('complete', exitCode=0),
+            frame('text', role='assistant', content='Compacting', compact={'phase': 'running'}),
+            frame('text', role='assistant', content='Compacted', compact={'phase': 'done', 'trigger': 'auto'}),
+            frame('text', role='user', content=gateway.DESKTOP_COMPACT_PREFIX + ' The summary below covers earlier work.'),
+            frame('text', role='user', content='Structured summary', isCompactSummary=True),
+            frame('text', role='assistant', content='Answer after compaction.'),
+            frame('text', role='user', content='Start new work.'),
+            frame('text', role='assistant', content='Answer to the new work.'),
+        ]
+        source = gateway.CloudCliSocketEvents(ChatSocketFixture(None, frames), CLOUD_SESSION,
+                                              background_state=lambda: False, progress=progress)
+
+        with self.assertRaises(StopIteration) as result:
+            next(gateway.cloudcli_events(source, progress))
+
+        parts = result.exception.value[1]
+        self.assertEqual(progress.tasks, {'build': 'completed'})
+        self.assertEqual([p.get('name') for p in parts if p['type'] == 'mcp_tool_use'], ['Compact'])
+        self.assertTrue(source.followup_superseded)
+        text = shown(parts)
+        self.assertIn('Answer after compaction.', text)
+        self.assertNotIn('Structured summary', text)
+        self.assertNotIn('Answer to the new work.', text)
+        self.assertNotIn('后台任务已完成', text)
+
+    def test_acp_disconnect_does_not_end_background_followup_before_resume(self):
+        from unittest.mock import Mock
+
+        class DisconnectedClient(ChatSocketFixture):
+            def recv_data(self, *, control_frame):
+                frame = super().recv_data(control_frame=control_frame)
+                if not frame[1]:
+                    raise gateway.cloudcli_websocket()[1]()
+                return frame
+
+        handler = Mock(headers={'anthropic-version': gateway.ACP_COMPAT_VERSION_HEADER})
+        stream = gateway.CloudCliMessagesStream(handler, MODEL)
+        progress = gateway.CloudCliProgress(stream, None, model=MODEL)
+        events = [
+            {'kind': 'text', 'role': 'assistant', 'content': 'Foreground'},
+            {'kind': 'complete', 'exitCode': 0},
+            {'kind': 'text', 'role': 'assistant', 'content': 'Delayed background result'},
+        ]
+
+        def snapshot():
+            if not progress.client_detached.is_set():
+                progress.client_detached.set()
+                return True
+            return False
+
+        source = gateway.CloudCliSocketEvents(
+            DisconnectedClient(None, [{**event, 'sessionId': CLOUD_SESSION} for event in events]),
+            CLOUD_SESSION, background_state=snapshot, progress=progress)
+        with (patch.object(source, 'BACKGROUND_QUIET_SECONDS', 0),
+              patch.object(source.connection, 'recv_data',
+                           wraps=source.connection.recv_data) as wire,
+              self.assertRaises(StopIteration) as completed):
+            next(gateway.cloudcli_events(source, progress))
+        self.assertGreaterEqual(wire.call_count, 4)
+        self.assertIn('Delayed background result', shown(completed.exception.value[1]))
+
     def test_paused_question_is_only_cleaned_up_after_native_close(self):
         from unittest.mock import Mock
         backend = Mock()
@@ -928,16 +1067,21 @@ class CloudCLIGatewayTests(unittest.TestCase):
             db.execute('INSERT INTO sessions VALUES (?,?,?,1)',
                        (namespace,gateway.history_signature(existing,'cloudcli'),CLOUD_SESSION))
             db.execute('INSERT INTO session_state VALUES (?,?,?,?,?)',(namespace,CLOUD_SESSION,MODEL,None,100))
-        rows = [{'sessionId':CLOUD_SESSION,'kind':'text','role':role,'content':text,'id':str(index),
-                 'timestamp':f'1970-01-01T00:01:{seconds}Z'}
-                for index,(role,text,seconds) in enumerate((
-                    ('assistant','Acknowledged.','39'),
-                    ('user','<task-notification>Native result</task-notification>','40'),
-                    ('user','(no content)','41'),
-                    ('assistant','First background progress.','42'),
-                    ('assistant','Second background progress.','43'),
-                    ('user','New independent web message.','44'),
-                    ('assistant','Answer to that message.','45')))]
+        frames = [
+            ('39', {'role': 'assistant', 'content': 'Acknowledged.'}),
+            ('40', {'role': 'user', 'content': '<task-notification>Native result</task-notification>'}),
+            ('40', {'role': 'user', 'content': '(no content)'}),
+            ('41', {'role': 'assistant', 'content': 'First background progress.'}),
+            ('42', {'role': 'assistant', 'content': 'Compacted', 'compact': {'phase': 'done'}}),
+            ('43', {'role': 'assistant', 'content': 'Internal summary', 'isCompactSummary': True}),
+            ('44', {'role': 'user', 'content': gateway.DESKTOP_COMPACT_PREFIX + ' Internal summary'}),
+            ('45', {'role': 'assistant', 'content': 'Second background progress.'}),
+            ('46', {'role': 'user', 'content': 'New independent web message.'}),
+            ('47', {'role': 'assistant', 'content': 'Answer to that message.'}),
+        ]
+        rows = [{'sessionId': CLOUD_SESSION, 'kind': 'text', 'id': str(index),
+                 'timestamp': f'1970-01-01T00:01:{seconds}Z', **frame}
+                for index, (seconds, frame) in enumerate(frames)]
         with patch.object(backend,'history_pages',return_value=[(rows,False)]):
             self.assertEqual(backend.desktop_followup_export(scope,False),{'messages':[]})
             with closing(sqlite3.connect(backend.path)) as db, db:
@@ -973,8 +1117,10 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-    def request(self, payload=None, *, path='/v1/messages', token=DESKTOP_TOKEN, session=None, diagnostic=None, beta=None, timeout=3, plan_review=None):
+    def request(self, payload=None, *, path='/v1/messages', token=DESKTOP_TOKEN, session=None, diagnostic=None, beta=None, timeout=3, plan_review=None, acp=False):
         headers = {'Authorization': f'Bearer {token}', 'x-claude-code-session-id': session or self.session}
+        if acp:
+            headers['anthropic-version'] = gateway.ACP_COMPAT_VERSION_HEADER
         if beta:
             headers['anthropic-beta'] = beta
         if diagnostic is not None:
@@ -1005,6 +1151,26 @@ class CloudCLIGatewayTests(unittest.TestCase):
     def assertNoNativeFallback(self):
         self.native_turn.assert_not_called()
         self.native_catalog.assert_not_called()
+
+    def test_acp_receipt_reports_native_session_only_for_the_matching_scope_and_message(self):
+        status, reply = self.request(conversation('fixture', stream=True), acp=True)
+        self.assertEqual(status, 200)
+        start = next(event for event in reply if event['type'] == 'message_start')
+        tail = next(event for event in reversed(reply) if event['type'] == 'message_delta')
+        self.assertEqual(tail['usage']['safecode_provider_session'], CLAUDE_SESSION)
+        self.assertNotIn('_safecode_provider_session', start['message'])
+        lookup = {'messageId': start['message']['id']}
+        path = '/v1/messages?safecode_acp=usage'
+        code, receipt = self.request(lookup, path=path)
+        self.assertEqual(code, 200)
+        self.assertEqual(receipt['providerSessionId'], CLAUDE_SESSION)
+        self.assertEqual(receipt['nativeSessionId'], CLAUDE_SESSION)
+        self.assertEqual(self.request(lookup, path=path, session=str(uuid.uuid4())),
+                         (200, {'usage': None}))
+        self.assertEqual(self.request({'messageId': 'msg_'+uuid.uuid4().hex}, path=path),
+                         (200, {'usage': None}))
+        self.assertEqual(len(self.cloud.requests), 1)
+        self.assertNoNativeFallback()
 
     def test_diagnostics_distinguish_cloudcli_http_from_upstream_sse_error(self):
         self.cloud.reply = (400, {'message': 'secret must not reach the diagnostic'})
@@ -5673,6 +5839,72 @@ class CloudCLIGatewayTests(unittest.TestCase):
                 with self.assertRaisesRegex(gateway.CloudCliError, '多个 CloudCLI 会话'):
                     backend.desktop_branch_source(db, new_scope, prefix, ())
 
+    def test_acp_restart_reminder_only_reports_the_matching_lost_turn(self):
+        from unittest.mock import Mock
+        backend = self.manager.cloudcli
+        stream = gateway.CloudCliMessagesStream(Mock(headers={'anthropic-version': gateway.ACP_COMPAT_VERSION_HEADER}), MODEL)
+        history = [{'role': 'user', 'content': 'first'}]
+        scope = backend.identity+':'+str(uuid.uuid4())
+        with backend.conversation_slot(scope, gateway.history_signature(history, 'cloudcli')) as turn:
+            turn.progress = gateway.CloudCliProgress(stream, None, model=MODEL)
+            turn.progress.permission_mode = 'default'
+            turn.progress.session = CLOUD_SESSION
+            turn.progress.lost_connection = turn.progress.dispatched = True
+            turn.parts = ({'type':'text', 'text':'partial output'},)
+            backend.remember_lost_stream(scope, turn)
+        def resume(namespace, text):
+            with patch.object(backend, 'resolve_model', return_value=(MODEL, None)):
+                return backend.resume_sdk_stream({'model': MODEL}, history+[{'role':'assistant', 'content':text}],
+                                                 None, namespace, stream, False, None, 'default')
+        self.assertIn('未重复提交', shown(resume(scope,'partial')['content']))
+        for other, text in ((scope+'x','partial'), (scope,'mismatch')):
+            with self.assertRaises(gateway.CloudCliError):
+                resume(other, text)
+        with backend.conversation_slot(scope):
+            pass
+        with self.assertRaises(gateway.CloudCliError):
+            resume(scope,'partial')
+        self.assertEqual(self.cloud.requests, [])
+
+    def test_acp_unread_receipt_waits_for_checkpoint_and_read_retries_are_idempotent(self):
+        backend = self.manager.cloudcli
+        header, mid = str(uuid.uuid4()), str(uuid.uuid4())
+        scope = backend.identity+':'+header
+        def delivery(op):
+            return backend.steer_acp(self.manager, {'operation':op,'messageId':mid,'content':'follow up'}, header)['delivery']
+        with backend.conversation_slot(scope) as turn:
+            turn.acp_steers[mid] = True
+            with closing(sqlite3.connect(backend.path)) as db, db:
+                db.execute('INSERT INTO acp_delivery VALUES (?,?,?,?)',(scope,mid,'unread',time.time()))
+            self.assertEqual(delivery('receipt'), 'pending')
+        self.assertEqual(delivery('receipt'), 'unread')
+        backend.save_acp_delivery(scope, mid, 'read')
+        self.assertEqual(delivery('track'), 'read')
+
+    def test_acp_stream_stop_is_scoped_and_survives_foreground_completion(self):
+        from unittest.mock import Mock
+        backend = self.manager.cloudcli
+        handler = Mock(headers={'anthropic-version': gateway.ACP_COMPAT_VERSION_HEADER})
+        stream = gateway.CloudCliMessagesStream(handler, MODEL)
+        stream.update_provider_session(CLAUDE_SESSION, threading.Event())
+        self.assertEqual(handler.send_sse.call_args.args[1]['usage']['safecode_provider_session'], CLAUDE_SESSION)
+        scope = str(uuid.uuid4())
+        with backend.conversation_slot(backend.identity+':'+scope) as turn:
+            turn.progress = gateway.CloudCliProgress(stream, None, model=MODEL)
+            turn.acp_foreground_ended = True
+            request = {'operation': 'stopStream', 'messageId': uuid.uuid4().hex}
+            self.assertEqual(backend.steer_acp(self.manager, request, scope)['delivery'], 'inactive')
+            self.assertFalse(turn.stop_requested.is_set())
+            request['messageId'] = stream.message_id[4:]
+            turn.reader = gateway.CloudCliMessagesStream(handler, MODEL)
+            self.assertEqual(backend.steer_acp(self.manager, request, scope)['delivery'], 'inactive')
+            self.assertFalse(turn.stop_requested.is_set())
+            request['messageId'] = turn.reader.message_id[4:]
+            authorize = Mock()
+            self.assertEqual(backend.steer_acp(self.manager, request, scope, authorize)['delivery'], 'stopping')
+            authorize.assert_called_once_with(MODEL)
+            self.assertTrue(turn.stop_requested.is_set())
+
     def test_stop_does_not_cancel_a_replacement_run(self):
         actions = []
         progress = gateway.CloudCliProgress(object(), None)
@@ -5928,7 +6160,8 @@ class CloudCLIGatewayTests(unittest.TestCase):
         turn = conversation('Initial default mode.')
         with patch.object(gateway, 'cloudcli_websocket', return_value=(
                 lambda *args, **kwargs: ChatSocketFixture(sent.append, events), OSError)):
-            for selected in (None, 'default', 'plan', 'acceptEdits', 'dontAsk', 'auto'):
+            modes = (None, 'default', 'plan', 'acceptEdits', 'dontAsk', 'bypassPermissions', 'auto')
+            for selected in modes:
                 reply = manager.run(turn, session_header=scope, permission_mode=selected)
                 self.assertEqual(sent[-1]['options']['permissionMode'], selected or 'auto')
                 turn['messages'].extend([{'role': 'assistant', 'content': reply['content']},
@@ -5936,14 +6169,14 @@ class CloudCLIGatewayTests(unittest.TestCase):
             self.assertEqual(len({item['sessionId'] for item in sent}), 1)
             turn['safeguards'] = [{'type':'dangerous_tool_use','classifier_context':{'v':1,'permission_mode':'plan'}}]
             with self.assertRaises(gateway.CloudCliError) as conflict:
-                manager.run(turn, session_header=scope, permission_mode='acceptEdits')
+                manager.run(turn, session_header=scope, permission_mode='bypassPermissions')
             self.assertEqual(conflict.exception.status, 409)
             self.assertEqual(conflict.exception.route_reason, 'permission_mode_mismatch')
             turn['safeguards'][0]['classifier_context']['permission_mode'] = 'unsupported'
             with self.assertRaises(gateway.CloudCliError) as invalid:
                 manager.run(turn, session_header=scope)
             self.assertEqual(invalid.exception.status, 400)
-            self.assertEqual(len(sent), 6)
+            self.assertEqual(len(sent), len(modes))
             del turn['safeguards']
             with self.assertRaises(gateway.CloudCliError) as missing:
                 manager.run(turn, session_header=scope, permission_mode='native')
@@ -5952,7 +6185,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
             probe = {'model':turn['model'], 'max_tokens':1, 'messages':[{'role':'user','content':'.'}]}
             for mode in ('native','plan'):
                 self.assertEqual(manager.run(probe, session_header=scope, permission_mode=mode)['content'][0]['text'], 'OK')
-            self.assertEqual(len(sent), 6)
+            self.assertEqual(len(sent), len(modes))
             turn['safeguards'] = [{'type':'dangerous_tool_use','classifier_context':{'v':1,'permission_mode':'auto'}}]
             reply = manager.run(turn, session_header=scope, permission_mode='native')
             self.assertEqual(sent[-1]['options']['permissionMode'], 'auto')
@@ -5964,8 +6197,13 @@ class CloudCLIGatewayTests(unittest.TestCase):
             turn['messages'].extend([{'role':'assistant','content':reply['content']},
                                      {'role':'user','content':'Continue with the native Auto signal.'}])
             turn['safeguards'] = [{'type':'dangerous_tool_use','classifier_context':{'v':1,'permission_mode':'auto'}}]
-            manager.run(turn, session_header=scope, permission_mode='cowork')
+            reply = manager.run(turn, session_header=scope, permission_mode='cowork')
             self.assertEqual(sent[-1]['options']['permissionMode'], 'auto')
+            turn['messages'].extend([{'role':'assistant','content':reply['content']},
+                                     {'role':'user','content':'Continue with bypassPermissions.'}])
+            turn['safeguards'] = [{'type':'dangerous_tool_use','classifier_context':{'v':1,'permission_mode':'bypassPermissions'}}]
+            manager.run(turn, session_header=scope, permission_mode='native')
+            self.assertEqual(sent[-1]['options']['permissionMode'], 'bypassPermissions')
             self.assertEqual(len({item['sessionId'] for item in sent}),1)
         self.assertFalse(self.cloud.requests)
 
@@ -5983,7 +6221,7 @@ class CloudCLIGatewayTests(unittest.TestCase):
                     manager.run(request, session_header=session)
                 self.assertEqual((failure.exception.status, failure.exception.error_type), (400, 'invalid_request_error'))
                 self.assertIn('补录 CloudCLI 网页授权', str(failure.exception))
-            for mode in ('default','acceptEdits','dontAsk','plan'):
+            for mode in ('default','acceptEdits','dontAsk','plan','bypassPermissions'):
                 with self.assertRaises(gateway.CloudCliError) as failure:
                     manager.run(payload, session_header=uuid.uuid4().hex, permission_mode=mode)
                 self.assertEqual(failure.exception.status, 400)

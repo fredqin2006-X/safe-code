@@ -1,5 +1,6 @@
 """SafeCode device enrolment and the private FRP authorization callback."""
 import argparse
+from concurrent.futures import Future
 from contextlib import closing, contextmanager
 import fcntl
 import hashlib
@@ -17,6 +18,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -272,6 +274,8 @@ class Devices:
         self.state = Path(state)
         self.home = Path.home() if home is None else Path(home)
         self.database = self.state/'device-bridge.sqlite3'
+        self.probes = {}
+        self.probes_lock = threading.Lock()
         with closing(self.connect()) as db, db:
             db.execute('''CREATE TABLE IF NOT EXISTS devices (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, proof TEXT NOT NULL,
@@ -393,14 +397,7 @@ class Devices:
   PermitLocalCommand no
   ConnectTimeout 5
 ''')
-        try:
-            # Windows can encode the machine/domain prefix in its OEM code page. The
-            # authorized username is ASCII, so undecodable bytes cannot match it.
-            result = subprocess.run(['/usr/bin/ssh', '-F', str(config), row['alias'], 'whoami'],
-                                    capture_output=True, check=True, timeout=8, encoding='utf-8', errors='replace')
-            if result.stdout.strip().split('\\')[-1].casefold() != username.casefold():
-                raise ValueError()
-        except (OSError, ValueError, subprocess.SubprocessError):
+        if not self.verify_login(row, username, key):
             raise DeviceError('无法验证专用 SSH 连接。') from None
         with closing(self.connect()) as db, db:
             changed = db.execute('UPDATE devices SET ready=1,username=?,hostkey=? WHERE id=? AND proof=? AND expires>?',
@@ -411,6 +408,32 @@ class Devices:
 
     def command(self, row):
         return shlex.join(['ssh', '-F', str(self.ssh_folder(row['id'])/'config'), row['alias']])
+
+    def verify_login(self, row, username, hostkey):
+        # Share only in-flight probes of the same pinned SSH identity.
+        key = (row['id'], row['port'], username, hostkey)
+        with self.probes_lock:
+            pending = self.probes.get(key)
+            if pending is None:
+                self.probes[key] = pending = Future()
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            return pending.result()
+        ok = False
+        try:
+            config = self.ssh_folder(row['id'])/'config'
+            reply = subprocess.run(['/usr/bin/ssh', '-F', str(config), row['alias'], 'whoami'],
+                                   capture_output=True, check=True, timeout=8, encoding='utf-8', errors='replace')
+            ok = reply.stdout.strip().split('\\')[-1].casefold() == username.casefold()
+            return ok
+        except (OSError, subprocess.SubprocessError):
+            return False
+        finally:
+            with self.probes_lock:
+                pending.set_result(ok)
+                del self.probes[key]
 
     def renew(self, row):
         with closing(self.connect()) as db, db:
@@ -463,21 +486,7 @@ class Devices:
         row = self.enrolled(owner, platform, device, proof)
         if not row['ready'] or row['expires'] <= time.time():
             raise DeviceOffline('SafeCode 设备控制已离线。')
-        try:
-            with socket.create_connection(('127.0.0.1', row['port']), timeout=2) as connection:
-                prefix = b'SSH-'
-                received = b''
-                deadline = time.monotonic() + 2
-                while len(received) < len(prefix):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError()
-                    connection.settimeout(remaining)
-                    chunk = connection.recv(len(prefix) - len(received))
-                    received += chunk
-                    if not chunk or not prefix.startswith(received):
-                        raise OSError()
-        except OSError:
+        if not self.verify_login(row, row['username'], row['hostkey']):
             raise DeviceOffline('SafeCode 设备控制已离线。') from None
         return {'id': row['id'], 'platform': row['platform'], 'hostname': row['hostname'],
                 'username': row['username'], 'alias': row['alias'], 'command': self.command(row),

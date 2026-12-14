@@ -566,7 +566,7 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
                     "暂时读不到这条桌面会话的权限模式，请确认当前模式后重试。");
                 return;
             }
-            if (selected is not (null or "auto" or "default" or "plan" or "acceptEdits" or "dontAsk" or "cowork"))
+            if (selected is not (null or "auto" or "default" or "plan" or "acceptEdits" or "dontAsk" or "cowork" or "bypassPermissions"))
             {
                 await RelayError(ctx,400,"invalid_request_error","unsupported_permission_mode",
                     "网关不支持当前权限模式，请在这条会话中选择受支持的权限模式。");
