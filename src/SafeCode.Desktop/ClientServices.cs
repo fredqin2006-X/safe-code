@@ -30,6 +30,11 @@ internal sealed record DownloadedInstaller(string Path,string Digest);
 internal sealed record UpdateInfo(string CurrentVersion,string? Version,string Status,string? Page,bool CanInstall=false);
 internal sealed class ClientServices : IDisposable
 {
+#if SAFECODE_DISABLE_UPDATES
+    public static bool UpdatesDisabled => true;
+#else
+    public static bool UpdatesDisabled => false;
+#endif
     private const string Repository="Muchuaner/safe-code";
     private const string ReleasesPage="https://github.com/"+Repository+"/releases";
     private const string ReleasesAtom=ReleasesPage+".atom";
@@ -272,6 +277,7 @@ internal sealed class ClientServices : IDisposable
     }
     public async Task<UpdateInfo> CheckUpdateAsync(bool force,CancellationToken ct)
     {
+        if(UpdatesDisabled)return new(currentVersion,null,"本地构建已禁用更新检查",null);
         await updateCheckGate.WaitAsync(ct);
         try
         {
@@ -429,6 +435,7 @@ internal sealed class ClientServices : IDisposable
     }
     public async Task<DownloadedInstaller> DownloadUpdateAsync(Action<long,long> progress,CancellationToken ct)
     {
+        if(UpdatesDisabled)throw new InvalidOperationException("本地构建已禁用软件更新。");
         var item = release ?? throw new InvalidOperationException("请先检查新版本；没有可验证的安装包时可打开 GitHub 下载页。");
         string folder = Path.Combine(directory, "Updates", item.Digest.ToLowerInvariant());
         Directory.CreateDirectory(folder);

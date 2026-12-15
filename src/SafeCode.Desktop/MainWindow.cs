@@ -387,6 +387,8 @@ public sealed class MainWindow : Window
             browser.CoreWebView2.SetVirtualHostNameToFolderMapping("safe-code.local", Path.Combine(AppContext.BaseDirectory, "Web"), CoreWebView2HostResourceAccessKind.DenyCors);
             await browser.CoreWebView2.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.DiskCache);
             if(IsAcceptance)await browser.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__safeCodeAcceptance=true;window.__safeCodeConnectionAcceptance="+(arguments[0]=="--connection-acceptance"?"true":"false")+";");
+            if(ClientServices.UpdatesDisabled)
+                await browser.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__safeCodeFixedVersion="+JsonSerializer.Serialize(ClientServices.Version)+";");
             await browser.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("""
                 window.__safeCodeDesktop=true;
                 for(const name of ['click','keydown'])document.addEventListener(name,e=>{if(!window.safeCodeNativeReady&&!e.target.closest?.('[data-safe-code-startup-close]')){e.preventDefault();e.stopImmediatePropagation();}},true);
@@ -814,6 +816,7 @@ public sealed class MainWindow : Window
             case "updates.download":
                 downloadedUpdate=await services.DownloadUpdateAsync((done,total)=>{_ = Dispatcher.BeginInvoke(async()=>{if(browser.CoreWebView2!=null&&!lifetime.IsCancellationRequested)await browser.CoreWebView2.ExecuteScriptAsync("window.safeCodeUpdateProgress?.("+done+","+total+")");});},lifetime.Token);return true;
             case "updates.install":
+                if(ClientServices.UpdatesDisabled)throw new InvalidOperationException("本地构建已禁用软件更新。");
                 if(deploying||maintenanceOperations>0)throw new InvalidOperationException("请等待当前操作完成后安装更新。");
                 if(downloadedUpdate==null||!File.Exists(downloadedUpdate.Path))throw new InvalidOperationException("请先下载并校验安装包。");
                 installingUpdate=true;

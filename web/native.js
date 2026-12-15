@@ -69,8 +69,19 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       $('#services-entry').textContent=available?'发现新版本':'更新与反馈';$('#services-entry').classList.toggle('has-update',available);
       const notice=$('#title-update-notice');notice.hidden=!available;notice.title=available?'发现新版本 '+info.version+'，点击查看更新':'打开更新与反馈';notice.setAttribute('aria-label',notice.title);
     }
-    async function checkUpdate(force=false){$('#check-update').disabled=true;$('#update-status').textContent='正在检查 GitHub…';try{displayUpdate(await native('updates.check',{force}));}catch(e){$('#update-status').textContent='检查失败：'+userErrorText(e);}finally{$('#check-update').disabled=false;}}
-    $('#check-update').onclick=()=>checkUpdate(true);
+    const fixedVersion=window.__safeCodeFixedVersion;
+    async function checkUpdate(force=false){
+      if(fixedVersion)return;
+      $('#check-update').disabled=true;$('#update-status').textContent='正在检查 GitHub…';
+      try{displayUpdate(await native('updates.check',{force}));}
+      catch(e){$('#update-status').textContent='检查失败：'+userErrorText(e);}
+      finally{$('#check-update').disabled=false;}
+    }
+    if(fixedVersion){
+      $('#check-update').hidden=true;
+      $('#check-update').onclick=null;
+      displayUpdate({currentVersion:fixedVersion,status:'本地构建已禁用更新检查'});
+    }else $('#check-update').onclick=()=>checkUpdate(true);
     $('#release-page').onclick=()=>{if(update?.page)window.open(update.page,'_blank');};
     window.safeCodeUpdateProgress=(done,total)=>{$('#update-status').textContent='正在下载 '+Math.round(done/total*100)+'%';};
     $('#download-update').onclick=async()=>{$('#download-update').disabled=true;try{await native('updates.download');$('#update-status').textContent='下载完成，SHA256 校验通过。'+(isMac?'请先安全卸载目录，再打开镜像替换应用。':'安装时会关闭当前客户端。');$('#download-update').hidden=true;$('#install-update').hidden=false;}catch(e){$('#update-status').textContent=userErrorText(e);}finally{$('#download-update').disabled=false;}};
@@ -2373,7 +2384,7 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
       else button.addEventListener('click',refreshPreferences);
     }
     // 版本查询与统计授权相互独立，验收模式不调用外部服务。
-    if(!window.__safeCodeAcceptance)setTimeout(()=>checkUpdate(false),1500);
+    if(!fixedVersion&&!window.__safeCodeAcceptance)setTimeout(()=>checkUpdate(false),1500);
     window.safeCodeRunIpAcceptance=async config=>{
       const checks={};
       try{
@@ -2399,6 +2410,18 @@ if (window.chrome?.webview && (location.host === 'safe-code.local' || (window.__
     window.safeCodeRunUpdateAcceptance=async()=>{
       try{
         await startupReady;showScreen('login');await native('window.resize',{wide:false});
+        if(fixedVersion){
+          $('#services-dialog').showModal();
+          for(const id of ['check-update','title-update-notice','release-page','download-update','install-update']){
+            if(!document.getElementById(id).hidden)throw new Error('本地构建仍显示更新入口 '+id);
+          }
+          if(!$('#update-status').textContent.includes(fixedVersion)||!$('#feedback-form').getClientRects().length)
+            throw new Error('本地构建版本或反馈入口缺失');
+          await native('acceptance.capture',{tag:'services'});
+          $('#services-dialog').close();
+          await native('acceptance.done',{success:true,fixedVersion,updatesDisabled:true,feedbackVisible:true});
+          return;
+        }
         displayUpdate({currentVersion:'Beta-0.4.3.3',version:'Beta-0.4.3.4',status:'发现新版本（界面预览）',page:null,canInstall:false});
         const notice=$('#title-update-notice'),bounds=notice.getBoundingClientRect(),controls=$('.window-controls').getBoundingClientRect();
         if(notice.hidden||bounds.right>controls.left||bounds.width<60)throw new Error('标题更新提示缺失或与窗口按钮重叠');

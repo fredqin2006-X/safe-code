@@ -3,6 +3,7 @@
   <PropertyGroup>
     <!-- The shared WPF and WinForms DPI mode must be set before WPF creates a window. -->
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <DefineConstants Condition="'$(SafeCodeDisableUpdates)' == 'true' Or Exists('../../.local/disable-desktop-updates')">$(DefineConstants);SAFECODE_DISABLE_UPDATES</DefineConstants>
   </PropertyGroup>
   <ItemGroup><Using Remove="System.Windows.Forms" /><Using Remove="System.Drawing" /></ItemGroup>
   <PropertyGroup><ApplicationIcon>../../assets/icons/safe-code-shortcut.ico</ApplicationIcon></PropertyGroup>
