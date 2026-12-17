@@ -2311,6 +2311,10 @@ class CloudCliProgress:
             return
         self.tasks[task] = status
         self.activity()
+        if status == 'failed' and getattr(self.stream, 'acp_context', False) is True:
+            # Keep the terminal state and native tool result. Never queue a
+            # second command preview in the ACP answer, even without a tool ID.
+            return
         if status == 'completed' and self.native_activity:
             # The native task/tool card reports completion.
             return
@@ -6971,21 +6975,39 @@ class CloudCliBackend:
                     row = db.execute('SELECT state FROM acp_delivery WHERE scope=? AND id=?',
                                      (namespace, message_id)).fetchone()
                     if row:
+                        if row[0] == 'unread' and message_id in turn.acp_steers:
+                            return {'delivery': 'pending'}
                         return {'delivery': row[0]}
-                    if (turn.acp_foreground_ended or turn.acp_steering_closed or turn.stop_requested.is_set()
-                            or observer.finished.is_set() or progress.followup_cutoff is not None):
+                    background = progress.followup_cutoff is not None
+                    if (turn.acp_steering_closed or turn.stop_requested.is_set() or observer.finished.is_set()
+                            or (turn.acp_foreground_ended and not background)):
                         return {'delivery': 'unread'}
+                    db.execute('DELETE FROM acp_delivery WHERE created < ?', (time.time()-7*86400,))
+                    if background:
+                        # There is no foreground run to steer. Leave delivery to
+                        # the adapter once the original turn commits and releases its slot.
+                        db.execute('INSERT INTO acp_delivery VALUES (?,?,?,?)',
+                                   (namespace, message_id, 'unread', time.time()))
+                        turn.acp_steers[message_id] = True
+                        return {'delivery': 'pending'}
+                    # Reserve the UUID without claiming that CloudCLI accepted it.
+                    db.execute('INSERT INTO acp_delivery VALUES (?,?,?,?)',
+                               (namespace, message_id, 'unknown', time.time()))
+                turn.tracked_acp_steers[message_id] = self, namespace
+                try:
                     if manager.review_prompt is not None:
                         text = manager.review_prompt(text)
-                    db.execute('DELETE FROM acp_delivery WHERE created < ?', (time.time()-7*86400,))
-                    db.execute('INSERT INTO acp_delivery VALUES (?,?,?,?)',
-                               (namespace, message_id, 'pending', time.time()))
-                turn.tracked_acp_steers[message_id] = self, namespace
-                if not self.send_steer(turn, observer, namespace, message_id, text, acp=True):
-                    self.save_acp_delivery(namespace, message_id, 'unread')
-                    del turn.tracked_acp_steers[message_id]
+                    accepted = self.send_steer(turn, observer, namespace, message_id, text, acp=True)
+                finally:
+                    # send_steer sets this marker immediately before ws.send and
+                    # clears it on explicit rejection. A lost ACK can still echo.
+                    if message_id not in turn.acp_steers:
+                        self.save_acp_delivery(namespace, message_id, 'unread')
+                        del turn.tracked_acp_steers[message_id]
+                if not accepted:
                     return {'delivery': 'unread'}
                 turn.acp_steers[message_id] = True
+                self.save_acp_delivery(namespace, message_id, 'pending')
                 return {'delivery': 'pending'}
             if message_id in turn.acp_steers:
                 if turn.acp_steers[message_id]:

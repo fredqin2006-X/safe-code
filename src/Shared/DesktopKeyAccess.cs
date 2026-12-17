@@ -553,7 +553,11 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         Guid? desktopSession = null;
         string? selected = null;
         string? ultraModel = null;
-        if (path == "/v1/messages" && Guid.TryParse(ctx.Request.Headers["x-claude-code-session-id"].ToString(),out var session))
+        // Steering targets an existing authenticated turn. An ACP session has
+        // no Desktop mode file and must not wait for one or get a new turn ID.
+        bool acpSteer = ctx.Request.QueryString.Value == "?safecode_acp=steer";
+        if (path == "/v1/messages" && !acpSteer &&
+            Guid.TryParse(ctx.Request.Headers["x-claude-code-session-id"].ToString(),out var session))
         {
             desktopSession=session;
             try

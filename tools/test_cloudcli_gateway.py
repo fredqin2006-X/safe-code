@@ -470,6 +470,43 @@ class CloudCLIStreamTests(unittest.TestCase):
         self.assertIn('Done.', text)
         stream.text.assert_any_call('\n\n> **SafeCode** · 已接收任务\n\n')
 
+    def test_acp_background_failure_keeps_tool_result_without_inserting_a_notice(self):
+        from unittest.mock import Mock
+
+        for order, streaming in product(('early', 'late', 'success', 'missing', 'orphan'), (True, False)):
+            with self.subTest(order=order, streaming=streaming):
+                handler = Mock(headers={'anthropic-version': gateway.ACP_COMPAT_VERSION_HEADER})
+                stream = gateway.CloudCliMessagesStream(handler, MODEL, send_events=streaming)
+                progress = gateway.CloudCliProgress(stream, None)
+                progress.feed(dict(kind='tool_use', toolName='Bash', toolId='b', toolInput={'command':'fixture'}))
+                result = dict(kind='tool_result', toolId='b', content='original output', isError=order != 'success')
+                if order == 'late':
+                    progress.feed(result)
+                notice = dict(taskId='background-id', description='private command', summary='private summary')
+                if order != 'orphan':
+                    notice['toolUseId'] = 'b'
+                progress.feed(dict(kind='task_started', **notice))
+                progress.feed(dict(kind='task_notification', status='failed', **notice))
+                if order not in ('missing', 'late'):
+                    progress.feed(result)
+                progress.feed(dict(kind='task_status', status='running', **notice))
+                progress.feed(dict(kind='text', role='assistant', content='Reply.'))
+                parts = progress.finish()
+                self.assertEqual(progress.tasks['background-id'], 'failed')
+                self.assertEqual(shown(parts), 'Reply.')
+                wire = str(handler.send_sse.call_args_list)
+                for fragment in ('后台任务失败', 'private command', 'background-id', 'private summary'):
+                    self.assertNotIn(fragment, wire)
+                if order != 'missing':
+                    block, = [part for part in parts if part['type'] == 'mcp_tool_result']
+                    self.assertEqual(block['is_error'], result['isError'])
+                    self.assertEqual(block['content'][0]['text'], 'original output')
+
+    def test_non_acp_session_keeps_background_failure_notice(self):
+        progress = gateway.CloudCliProgress(None, None)
+        progress.feed(dict(kind='task_notification', status='failed', taskId='bg'))
+        self.assertIn('后台任务失败', shown(progress.finish()))
+
     def test_streamed_results_surface_only_one_milestone_per_kind(self):
         from unittest.mock import Mock
 
@@ -5955,6 +5992,72 @@ class CloudCLIGatewayTests(unittest.TestCase):
         self.assertEqual(delivery('receipt'), 'unread')
         backend.save_acp_delivery(scope, mid, 'read')
         self.assertEqual(delivery('track'), 'read')
+
+    def test_acp_track_distinguishes_connect_failure_from_lost_ack(self):
+        from unittest.mock import Mock
+
+        backend = self.manager.cloudcli
+        backend.config['desktopQuestions'] = {'token': 'fixture'}
+        header = str(uuid.uuid4())
+        scope = backend.identity+':'+header
+        for stage, expected in [('connect', 'unread'), ('ack', 'unknown'), ('accepted', 'pending')]:
+            with self.subTest(stage=stage), backend.conversation_slot(scope) as turn:
+                mid = str(uuid.uuid4())
+                request = dict(operation='track', messageId=mid, content='follow up')
+                turn.progress = gateway.CloudCliProgress(None, None, model=MODEL)
+                turn.progress.session = CLOUD_SESSION
+                turn.progress.turn_watch = SimpleNamespace(finished=threading.Event(), find_run=lambda **kw: 42)
+                ws = Mock()
+                if stage == 'ack':
+                    ws.recv.side_effect = TimeoutError()
+                else:
+                    ws.recv.return_value = json.dumps(dict(kind='chat_steer_accepted', sessionId=CLOUD_SESSION,
+                                                          messageId=mid))
+                with patch.object(gateway, 'cloudcli_websocket', return_value=(None, OSError)), \
+                     patch.object(backend, 'running_since', return_value=42), \
+                     patch.object(backend, 'web_socket', return_value=ws) as connect:
+                    if stage == 'connect':
+                        connect.side_effect = ConnectionRefusedError()
+                    if stage == 'accepted':
+                        self.assertEqual(backend.steer_acp(self.manager, request, header), {'delivery': expected})
+                    else:
+                        with self.assertRaises(gateway.CloudCliError):
+                            backend.steer_acp(self.manager, request, header)
+                    for op in ('receipt', 'track'):
+                        self.assertEqual(backend.steer_acp(self.manager, dict(request, operation=op), header),
+                                         {'delivery': expected})
+                    self.assertEqual(mid in turn.tracked_acp_steers, stage != 'connect')
+                    connect.assert_called_once()
+                    self.assertEqual(ws.send.call_count, int(stage != 'connect'))
+
+    def test_acp_track_defers_during_background_until_the_original_turn_releases_its_slot(self):
+        backend = self.manager.cloudcli
+        backend.config['desktopQuestions'] = {'token': 'fixture'}
+        header = str(uuid.uuid4())
+        scope = backend.identity+':'+header
+        requests = [dict(operation='track', messageId=str(uuid.uuid4()), content=text)
+                    for text in ('first follow up', 'second follow up')]
+        with backend.conversation_slot(scope) as turn, patch.object(backend, 'send_steer') as send:
+            turn.progress = gateway.CloudCliProgress(None, None, model=MODEL)
+            turn.progress.session = CLOUD_SESSION
+            turn.progress.turn_watch = SimpleNamespace(finished=threading.Event())
+            turn.acp_foreground_ended = True
+            turn.progress.followup_cutoff = time.time()
+            for request in requests:
+                for operation in ('track', 'track', 'receipt'):
+                    self.assertEqual(backend.steer_acp(self.manager, dict(request, operation=operation), header),
+                                     {'delivery': 'pending'})
+            turn.acp_steering_closed = True
+            turn.progress.followup_cutoff = None
+            self.assertEqual(backend.steer_acp(
+                self.manager, dict(requests[0], messageId=str(uuid.uuid4())), header), {'delivery': 'unread'})
+            self.assertEqual(backend.steer_acp(self.manager, dict(requests[0], operation='receipt'), header),
+                             {'delivery': 'pending'})
+            send.assert_not_called()
+        with backend.conversation_slot(scope):
+            for request in requests:
+                self.assertEqual(backend.steer_acp(self.manager, dict(request, operation='receipt'), header),
+                                 {'delivery': 'unread'})
 
     def test_acp_stream_stop_is_scoped_and_survives_foreground_completion(self):
         from unittest.mock import Mock
