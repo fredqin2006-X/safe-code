@@ -1,5 +1,5 @@
 ﻿; 本地构建单个离线安装文件；不发布任何内容。
-#define AppVersion "0.5.5.1"
+#define AppVersion "0.5.5.2"
 #ifndef AppSource
   #define AppSource "..\dist\SafeCode-" + AppVersion + "-win-x64"
 #endif
