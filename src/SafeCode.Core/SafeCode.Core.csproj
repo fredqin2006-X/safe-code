@@ -4,7 +4,7 @@
   <ItemGroup><EmbeddedResource Include="../../third_party/claude-desktop-zh-cn/frontend-zh-CN.json.gz" LogicalName="SafeCode.ClientLanguage.zh-Hans.gz" /></ItemGroup>
   <ItemGroup>
     <!-- SDK path inference can omit Remote when a checkout is reached via a symlink. -->
-    <EmbeddedResource Include="Remote/*.py;Remote/*.zip;Remote/browser-bridge.js;Remote/cloudcli-lock.json"
+    <EmbeddedResource Include="Remote/*.py;Remote/*.zip;Remote/browser-bridge.js;Remote/cloudcli-lock.json;Remote/cloudcli-fork.patch"
       LogicalName="SafeCode.Core.Remote.%(Filename)%(Extension)" />
   </ItemGroup>
   <ItemGroup>

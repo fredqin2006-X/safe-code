@@ -7,3 +7,9 @@ Publish each completed Windows update to `fredqin2006-X/safe-code` as a GitHub R
 3. Verify the package and install the same build locally. Push the source and tag, publish the installer ZIP and checksum, then compare the published asset digest with the local ZIP.
 
 Build from a source checkout. Keep installed configuration, history, credentials and all machine-specific state out of the release ZIP.
+
+## CloudCLI 1.37.13
+
+Safe Code 0.5.5.3 includes a deployment diff and the matching AGPL source patch. See `third_party/THIRD_PARTY_NOTICES.md` for the upstream commit and build instructions. Run `python tools/build_cloudcli_patch.py <npm-tarball> <dist-server.next/server/modules>` to regenerate the runtime diff. Review the printed stock, patched and diff hashes against `agent.py` and test the patched package before releasing.
+
+New installs and managed upgrades patch the staged npm files before activation. A managed stock installation at the same version is eligible for a gateway update. Already patched, unknown same-version, newer and external installations are left alone by automatic upgrades. Explicit reinstall uses the existing lock and applies the patch only to 1.37.13.

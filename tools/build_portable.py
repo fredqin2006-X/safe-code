@@ -20,6 +20,8 @@ shutil.copy2(root/'LICENSE',output/'LICENSE')
 shutil.copy2(root/'third_party'/'THIRD_PARTY_NOTICES.md',output/'THIRD_PARTY_NOTICES.md')
 shutil.copy2(root/'docs/WINDOWS.md',output/'使用说明.txt')
 legal=output/'licenses';legal.mkdir()
+for name in ('cloudcli-AGPL-3.0.txt','cloudcli-1.37.13-source.patch'):
+ shutil.copy2(root/'third_party'/name,legal/name)
 shutil.copy2(root/'third_party/claude-desktop-zh-cn/LICENSE',legal/'claude-desktop-zh-cn-LICENSE')
 assets=json.loads((root/'src/SafeCode.Desktop/obj/project.assets.json').read_text())
 packages=set(assets.get('libraries',{}))

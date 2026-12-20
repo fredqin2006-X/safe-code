@@ -106,7 +106,7 @@ class UsagePlugins(unittest.TestCase):
     def test_background_cloud_setup_carries_the_verified_bundle(self):
         modules = self.home/'modules'
         modules.mkdir()
-        for name in ('agent.py', 'network.py', 'socks_egress.py', 'cloudcli-lock.json.gz'):
+        for name in ('agent.py', 'network.py', 'socks_egress.py', 'cloudcli-lock.json.gz', 'cloudcli-fork.patch'):
             (modules/name).touch()
         archive = REMOTE/'usage-plugins.zip'
         shutil.copyfile(archive, modules/archive.name)
@@ -114,6 +114,7 @@ class UsagePlugins(unittest.TestCase):
             job = agent.start_job({'op':'cloud'})
         job_file = self.home/'jobs'/job['jobId']/archive.name
         self.assertEqual(job_file.read_bytes(), archive.read_bytes())
+        self.assertTrue((job_file.parent/'cloudcli-fork.patch').is_file())
 
 
 if __name__ == '__main__':

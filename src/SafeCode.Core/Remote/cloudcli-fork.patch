@@ -1,0 +1,457 @@
+diff --git stock/providers/list/claude/claude-runtime.provider.js fork/providers/list/claude/claude-runtime.provider.js
+index b9ed381..8ed4d9f 100644
+--- stock/providers/list/claude/claude-runtime.provider.js
++++ fork/providers/list/claude/claude-runtime.provider.js
+@@ -12,6 +12,7 @@
+  * - WebSocket message streaming
+  */
+ import crypto from 'crypto';
++import { spawn } from 'node:child_process';
+ import { promises as fs } from 'fs';
+ import os from 'os';
+ import path from 'path';
+@@ -28,6 +29,7 @@ import { createCompleteMessage, createNormalizedMessage, errorMessage } from '..
+ // infer as the only accepted types; this states the shape callers really pass.
+ const notificationEvent = createNotificationEvent;
+ const activeSessions = new Map();
++const backgroundHolds = new WeakSet();
+ // Outstanding background tasks per live session, keyed like activeSessions. An
+ // entry lives exactly as long as the map entry it shadows: cleared when the
+ // session is removed, and reset when a newer run takes the key over.
+@@ -36,7 +38,9 @@ const pendingToolApprovals = new Map();
+ // Sessions cancelled via abort-session. The abort handler already sent the
+ // terminal `complete` (aborted: true) to the client, so the run loop must not
+ // emit a second one when its generator winds down.
+-const abortedSessionIds = new Set();
++const abortedQueries = new WeakSet();
++const stoppingQueries = new WeakMap();
++const ownedProcesses = new WeakMap();
+ // Query instances interrupted because a newer run took over their session id
+ // (see addSession). Their run loops must stay silent on wind-down: the map
+ // entry, the abort flag, and all client-facing events belong to the new run.
+@@ -326,7 +330,7 @@ function addSession(sessionId, queryInstance, writer = null, releaseInput = null
+     // found nothing to interrupt). Overwriting it here would strand its
+     // generator forever — this map entry is the only handle for interrupting
+     // it. Stop it directly rather than via abortClaudeSDKSession, whose
+-    // session-keyed abortedSessionIds flag would be consumed by the new run
++    // session-keyed cancellation flag would be consumed by the new run
+     // and suppress its terminal `complete`.
+     const superseding = Boolean(existing && existing.status === 'active' && existing.instance && existing.instance !== queryInstance);
+     if (superseding && existing) {
+@@ -530,6 +534,7 @@ function buildTokenBudget(messageUsage, reportedContextWindow) {
+     return {
+         used: inputTokens + outputTokens,
+         total: contextWindow,
++        contextWindowReported: Boolean(reportedContextWindow),
+         inputTokens,
+         outputTokens,
+         cacheReadTokens,
+@@ -616,6 +621,7 @@ function extractCumulativeTokenBudget(rawMessage, reportedContextWindow) {
+     return {
+         used: totalUsed,
+         total: contextWindow,
++        contextWindowReported: Boolean(reportedContextWindow),
+         inputTokens,
+         outputTokens,
+         breakdown: {
+@@ -946,6 +952,19 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+     const providerSessionId = options.resumeFromScratch
+         ? null
+         : context.resolveProviderSessionId(sessionId);
++    // A resumed CLI may process a pending task notification before it reads the
++    // new stdin prompt. Tie completion to the prompt UUID, using the replay
++    // echo for SDK versions that omit the UUID from the result.
++    const resumePromptId = providerSessionId && !options.resumeFromScratch ? crypto.randomUUID() : null;
++    let resumePromptRead = false;
++    let awaitingResumeResult = Boolean(resumePromptId);
++    let resumeReceiptTimer = null;
++    const clearResumeReceiptTimer = () => {
++        if (resumeReceiptTimer) {
++            clearTimeout(resumeReceiptTimer);
++            resumeReceiptTimer = null;
++        }
++    };
+     // Provider-native id as the SDK reports it (starts as the resume id, or is
+     // captured from the stream for brand-new sessions).
+     let capturedSessionId = providerSessionId;
+@@ -1052,6 +1071,9 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+         else {
+             releasePromptStream();
+         }
++        if (queryInstance) {
++            backgroundHolds.delete(queryInstance);
++        }
+     };
+     // Arms (or re-arms) the idle countdown that eventually closes stdin.
+     const scheduleRelease = () => {
+@@ -1080,7 +1102,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+         }
+         const [steerMessage] = await buildPromptMessages(steerCommand, images, files, options.cwd);
+         // Reading attachments takes a moment; the turn may have ended meanwhile.
+-        if (turnCompleteSent || !steerMessage) {
++        if (turnCompleteSent || !steerMessage || (queryInstance && abortedQueries.has(queryInstance))) {
+             return false;
+         }
+         pendingSteerIds.add(messageId);
+@@ -1107,6 +1129,18 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+             model: resolvedModel || options.model,
+             effortModels,
+         });
++        // A CLI can start queued work even after interrupt() acknowledges.
++        // Retain only this query's child, never find it by name or session id.
++        let child;
++        if (process.platform === 'linux') {
++            sdkOptions.spawnClaudeCodeProcess = ({ command, args, cwd, env, signal }) => {
++                const proc = spawn(command, args, { cwd, env, signal, stdio: 'pipe' });
++                if (!sdkOptions.stderr)
++                    proc.stderr.resume();
++                child = proc;
++                return proc;
++            };
++        }
+         const mcpServers = await loadMcpConfig(options.cwd);
+         if (mcpServers) {
+             sdkOptions.mcpServers = mcpServers;
+@@ -1120,6 +1154,9 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+         // `result`. The message list is reusable, but each query attempt needs its
+         // own stream because an async generator cannot be replayed once consumed.
+         const promptMessages = await buildPromptMessages(command, options.images, options.files, options.cwd);
++        const initialMessages = resumePromptId
++            ? promptMessages.map((message) => ({ ...message, uuid: resumePromptId }))
++            : promptMessages;
+         sdkOptions.hooks = {
+             Notification: [{
+                     matcher: '',
+@@ -1273,7 +1310,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+         // The SDK's own `query`, unless the caller supplies one (tests script the
+         // stream to drive the hold logic below without a CLI process).
+         const createQuery = context.createQuery ?? query;
+-        let heldPrompt = createHeldPromptStream(promptMessages);
++        let heldPrompt = createHeldPromptStream(initialMessages);
+         releasePromptStream = heldPrompt.release;
+         pushPromptMessage = heldPrompt.push;
+         try {
+@@ -1289,7 +1326,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+             delete sdkOptions.hooks;
+             // Discard the abandoned stream and build a fresh one for the retry.
+             heldPrompt.release();
+-            heldPrompt = createHeldPromptStream(promptMessages);
++            heldPrompt = createHeldPromptStream(initialMessages);
+             releasePromptStream = heldPrompt.release;
+             pushPromptMessage = heldPrompt.push;
+             queryInstance = createQuery({
+@@ -1298,6 +1335,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+             });
+         }
+         // Track the query instance for abort capability
++        ownedProcesses.set(queryInstance, () => child);
+         if (sessionKey()) {
+             addSession(sessionKey(), queryInstance, ws, releasePromptStream, steerIntoTurn);
+         }
+@@ -1305,9 +1343,10 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+         // over, then holds the process for background work or lets it go.
+         const settleTurnResult = () => {
+             // The turn is done as far as the client is concerned.
+-            const abortPending = sessionKey() ? abortedSessionIds.has(sessionKey()) : false;
++            if (queryInstance && (abortedQueries.has(queryInstance) || supersededInstances.has(queryInstance)))
++                return;
+             const stillOutstanding = backgroundWork.hasOutstanding(sessionKey());
+-            if (!turnCompleteSent && !abortPending) {
++            if (!turnCompleteSent) {
+                 turnCompleteSent = true;
+                 ws.send(createCompleteMessage({ provider: 'claude', sessionId: capturedSessionId || sessionId || null, exitCode: 0 }));
+                 notifyRunStopped({
+@@ -1318,7 +1357,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+                     stopReason: 'completed'
+                 });
+             }
+-            else if (heldForBackgroundWork && !abortPending && !stillOutstanding) {
++            else if (heldForBackgroundWork && !stillOutstanding) {
+                 // A result after the turn already reported complete means the work we
+                 // held the process open for has finished and pushed a follow-up turn
+                 // — the last of it, when nothing else is still running.
+@@ -1350,6 +1389,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+             sawTaskEventThisTurn = false;
+             if (holdForTurn) {
+                 heldForBackgroundWork = true;
++                backgroundHolds.add(queryInstance);
+                 scheduleRelease();
+             }
+             else {
+@@ -1382,8 +1422,13 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+         console.log('Starting async generator loop for session:', capturedSessionId || 'NEW');
+         for await (const rawMessage of queryInstance) {
+             const message = rawMessage;
++            if (supersededInstances.has(queryInstance))
++                continue;
++            // A final read receipt may have been in flight when the user stopped.
++            if (abortedQueries.has(queryInstance) && !(message.type === 'user' && message.isReplay === true))
++                continue;
+             // Capture session ID from first message
+-            if (message.session_id && !capturedSessionId) {
++            if (message.session_id && !capturedSessionId && !abortedQueries.has(queryInstance)) {
+                 capturedSessionId = message.session_id;
+                 addSession(sessionKey(), queryInstance, ws, releasePromptStream, steerIntoTurn);
+                 // Set session ID on writer
+@@ -1408,6 +1453,10 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+             // The CLI's echo of a message it read from stdin (see `extraArgs`).
+             if (message.type === 'user' && message.isReplay === true) {
+                 const echoedId = typeof message.uuid === 'string' ? message.uuid : '';
++                if (echoedId === resumePromptId) {
++                    resumePromptRead = true;
++                    clearResumeReceiptTimer();
++                }
+                 pendingSteerIds.delete(echoedId);
+                 if (steeredMessageIds.has(echoedId)) {
+                     if (steerFollowUpTimer && pendingSteerIds.size === 0) {
+@@ -1424,6 +1473,27 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+                 }
+                 continue;
+             }
++            if (awaitingResumeResult && message.type === 'result') {
++                const promptId = message.user_message_uuid;
++                const promptIds = Array.isArray(message.user_message_uuids) ? message.user_message_uuids : [];
++                const hasPromptIds = typeof promptId === 'string' || promptIds.length > 0;
++                const belongsToPrompt = hasPromptIds
++                    ? promptId === resumePromptId || promptIds.includes(resumePromptId)
++                    : resumePromptRead;
++                const abortPending = abortedQueries.has(queryInstance);
++                // A startup error can arrive before the CLI reads any input. Allow it
++                // through, but discard results explicitly attributed to other prompts.
++                if (!belongsToPrompt && !abortPending && (hasPromptIds || message.subtype === 'success')) {
++                    if (!resumePromptRead && !resumeReceiptTimer) {
++                        // Allow stdin to close if the CLI never acknowledges the prompt.
++                        resumeReceiptTimer = setTimeout(releasePromptStream, STEER_FOLLOW_UP_GRACE_MS);
++                        resumeReceiptTimer.unref?.();
++                    }
++                    continue;
++                }
++                awaitingResumeResult = false;
++                clearResumeReceiptTimer();
++            }
+             // Transform and normalize message via adapter
+             const transformedMessage = transformMessage(message);
+             const sid = capturedSessionId || sessionId || null;
+@@ -1464,9 +1534,9 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+             if (!tokenBudgetData
+                 && turnContextWindow
+                 && lastSentTokenBudget
+-                && lastSentTokenBudget.total !== turnContextWindow) {
++                && (lastSentTokenBudget.total !== turnContextWindow || !lastSentTokenBudget.contextWindowReported)) {
+                 // The reading stands; only the window it is measured against was wrong.
+-                tokenBudgetData = { ...lastSentTokenBudget, total: turnContextWindow };
++                tokenBudgetData = { ...lastSentTokenBudget, total: turnContextWindow, contextWindowReported: true };
+             }
+             if (tokenBudgetData) {
+                 if (message.type === 'assistant') {
+@@ -1497,7 +1567,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+                 maybeReleasePromptStream();
+             }
+             if (message.type === 'result') {
+-                const abortPending = sessionKey() ? abortedSessionIds.has(sessionKey()) : false;
++                const abortPending = abortedQueries.has(queryInstance);
+                 if (pendingSteerIds.size > 0 && !abortPending) {
+                     // The turn ended before Claude reached a tool-call boundary, so the
+                     // steered messages it never read are still queued in the CLI, which
+@@ -1526,8 +1596,11 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+         // Send the terminal completion event — skipped for aborted runs, whose
+         // terminal `complete` (aborted: true) was already sent by abort-session, and
+         // for runs that already reported completion when their `result` arrived.
+-        const wasAborted = !superseded && sessionKey() ? abortedSessionIds.delete(sessionKey()) : false;
++        const wasAborted = abortedQueries.has(queryInstance);
+         if (!turnCompleteSent && !superseded) {
++            if (awaitingResumeResult && !wasAborted) {
++                throw new Error('The resumed CLI closed before returning a result for the new message.');
++            }
+             turnCompleteSent = true;
+             if (!wasAborted) {
+                 ws.send(createCompleteMessage({ provider: 'claude', sessionId: capturedSessionId || sessionId || null, exitCode: 0 }));
+@@ -1554,7 +1627,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+             // owns the abort flag and all further client-facing events.
+             return;
+         }
+-        const wasAborted = sessionKey() ? abortedSessionIds.delete(sessionKey()) : false;
++        const wasAborted = !!queryInstance && abortedQueries.has(queryInstance);
+         if (wasAborted) {
+             // The abort already produced the terminal complete; a generator throw
+             // caused by interrupt() is expected noise, not a user-facing error. It
+@@ -1594,6 +1667,7 @@ async function queryClaudeSDK(command, options = {}, ws, context) {
+     finally {
+         // Always close stdin — otherwise an aborted or failed run leaves the CLI
+         // process (and its MCP servers) alive until the server exits.
++        clearResumeReceiptTimer();
+         if (idleReleaseTimer) {
+             clearTimeout(idleReleaseTimer);
+             idleReleaseTimer = null;
+@@ -1616,28 +1690,51 @@ async function abortClaudeSDKSession(sessionId) {
+         console.log(`Session ${sessionId} not found`);
+         return false;
+     }
++    const pending = stoppingQueries.get(session.instance);
++    if (pending)
++        return pending;
++    const stop = stopOwnedQuery(sessionId, session);
++    stoppingQueries.set(session.instance, stop);
++    return stop;
++}
++async function stopOwnedQuery(sessionId, session) {
++    const instance = session.instance;
++    abortedQueries.add(instance);
++    session.status = 'aborted';
++    // Send task stops before closing stdin. A blocked control reply must not
++    // delay closing the query indefinitely.
++    let timer;
+     try {
+-        console.log(`Aborting SDK session: ${sessionId}`);
+-        // Mark before interrupting so the run loop knows not to emit its own
+-        // terminal complete (the abort handler sends the aborted one).
+-        abortedSessionIds.add(sessionId);
+-        // Call interrupt() on the query instance
+-        await session.instance.interrupt();
+-        // Release the held stdin stream; without this the CLI stays up for the rest
+-        // of the post-turn hold even though the user cancelled.
++        const interrupted = Promise.resolve().then(() => instance.interrupt());
++        releaseHeldSession(sessionId);
++        await Promise.race([interrupted, new Promise(resolve => { timer = setTimeout(resolve, 500); })]);
++    }
++    catch {
+         session.releaseInput?.();
+-        // Update session status
+-        session.status = 'aborted';
+-        // Clean up session
+-        removeSession(sessionId);
+-        return true;
+     }
+-    catch (error) {
+-        console.error(`Error aborting session ${sessionId}:`, error);
+-        // The run keeps going; let it emit its own terminal complete.
+-        abortedSessionIds.delete(sessionId);
+-        return false;
++    finally {
++        clearTimeout(timer);
++    }
++    const child = ownedProcesses.get(instance)?.();
++    try {
++        instance.close?.();
+     }
++    catch {
++        // The SDK may already have closed its transport.
++    }
++    if (child && child.pid && child.exitCode === null && child.signalCode === null) {
++        await new Promise((resolve) => {
++            const force = setTimeout(() => child.kill('SIGKILL'), 1500);
++            child.once('exit', () => {
++                clearTimeout(force);
++                resolve();
++            });
++            child.kill('SIGTERM');
++        });
++    }
++    if (getSession(sessionId)?.instance === instance)
++        removeSession(sessionId);
++    return true;
+ }
+ /**
+  * Delivers a user message into a session's running turn ("steering"): Claude
+@@ -1673,7 +1770,13 @@ async function steerClaudeSDKSession(sessionId, command, options = {}) {
+  * session is still busy.
+  */
+ function listClaudeSDKBackgroundWork() {
+-    return backgroundWork.list();
++    const sessions = new Map(backgroundWork.list().map((entry) => [entry.sessionId, entry]));
++    for (const [sessionId, session] of activeSessions) {
++        if (!sessions.has(sessionId) && backgroundHolds.has(session.instance)) {
++            sessions.set(sessionId, { sessionId, tasks: [] });
++        }
++    }
++    return [...sessions.values()];
+ }
+ /**
+  * Stops one outstanding background task through the SDK, which then emits a
+@@ -1911,4 +2014,3 @@ export const claudeRuntime = {
+ };
+ // Export public API
+ export { queryClaudeSDK, abortClaudeSDKSession, steerClaudeSDKSession, listClaudeSDKBackgroundWork, stopClaudeSDKTask, isClaudeSDKSessionActive, getClaudeSDKSessionStartTime, getActiveClaudeSDKSessions, resolveToolApproval, getPendingApprovalsForSession, reconnectSessionWriter, extractTokenBudget, extractCumulativeTokenBudget };
+-//# sourceMappingURL=claude-runtime.provider.js.map
+\ No newline at end of file
+diff --git stock/providers/services/sessions.service.js fork/providers/services/sessions.service.js
+index 47dfb27..aac5fed 100644
+--- stock/providers/services/sessions.service.js
++++ fork/providers/services/sessions.service.js
+@@ -190,13 +190,14 @@ export const sessionsService = {
+                     running.tasks = tasks;
+                     continue;
+                 }
++                const run = chatRunRegistry.getRun(sessionId);
+                 entries.push({
+                     sessionId,
+                     provider: provider.id,
+-                    startedAt: Math.min(...tasks.map((task) => task.startedAt)),
++                    startedAt: tasks.length ? Math.min(...tasks.map((task) => task.startedAt)) : run?.startedAt ?? Date.now(),
+                     // The completed run stays in the registry for a while, and a client
+                     // that subscribes with its lastSeq replays the tail it missed.
+-                    lastSeq: chatRunRegistry.getRun(sessionId)?.lastSeq ?? 0,
++                    lastSeq: run?.lastSeq ?? 0,
+                     background: true,
+                     canInterrupt: false,
+                     tasks,
+@@ -762,4 +763,3 @@ export const sessionsService = {
+         return { sessionId, summary };
+     },
+ };
+-//# sourceMappingURL=sessions.service.js.map
+\ No newline at end of file
+diff --git stock/websocket/services/chat-websocket.service.js fork/websocket/services/chat-websocket.service.js
+index 84dd0f2..85c0f60 100644
+--- stock/websocket/services/chat-websocket.service.js
++++ fork/websocket/services/chat-websocket.service.js
+@@ -198,6 +198,9 @@ async function dispatchRun(ws, userId, sessionId, session, data, dependencies, e
+         // "processing" forever on every connected client. Scoped to THIS run —
+         // a queued message can start the session's next run before this promise
+         // settles, and the session-keyed completeRun would kill that new run.
++        const stopping = pendingAborts.get(run);
++        if (stopping)
++            await stopping.catch(() => false);
+         chatRunRegistry.completeRunIfCurrent(run, { exitCode: 1 });
+     }
+     return { started: true, error: failure };
+@@ -463,11 +466,21 @@ async function handleChatAbort(ws, data, dependencies) {
+         return;
+     }
+     const run = chatRunRegistry.getRun(sessionId);
+-    if (!run || run.status !== 'running') {
++    // A scoped gateway abort may also stop a held background query, but
++    // never a replacement that reused the same app session.
++    const scoped = data.expectedStartedAt !== undefined;
++    if (!run || (scoped && data.expectedStartedAt !== run.startedAt) ||
++        (run.status !== 'running' && !(scoped && run.provider === 'claude'))) {
+         sendProtocolError(ws, 'NO_ACTIVE_RUN', `Session "${sessionId}" has no active run.`, sessionId);
+         return;
+     }
+-    const success = await dependencies.runtime.abort(run.provider, sessionId);
++    const stopping = dependencies.runtime.abort(run.provider, sessionId);
++    pendingAborts.set(run, stopping);
++    const success = await stopping;
++    if (scoped && !success) {
++        sendProtocolError(ws, 'NO_ACTIVE_RUN', 'The specified process could not be stopped.', sessionId);
++        return;
++    }
+     // Scoped to the run that was stopped: a stop can take a round trip, and a
+     // new run of the session may have started by the time it returns.
+     chatRunRegistry.completeRunIfCurrent(run, {
+@@ -475,6 +488,9 @@ async function handleChatAbort(ws, data, dependencies) {
+         aborted: true,
+     });
+ }
++// Closing a query resolves runtime.run() before its child has necessarily exited.
++// Let the abort owner emit the terminal event before the run's fallback does.
++const pendingAborts = new WeakMap();
+ /**
+  * Handles `chat.stop-task`: stops one background task of a session — an
+  * agent, a workflow or a backgrounded command that is still going after its
+@@ -698,4 +714,3 @@ export function handleChatConnection(ws, request, dependencies) {
+         connectedClients.delete(ws);
+     });
+ }
+-//# sourceMappingURL=chat-websocket.service.js.map
+\ No newline at end of file

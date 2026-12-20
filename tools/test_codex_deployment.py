@@ -167,6 +167,53 @@ class Deployment(unittest.TestCase):
     def update(self):
         return agent.gateway_cloudcli_update(self.entry, ['config'], ['admin'], self.rollback)
 
+    def test_cloudcli_patch_targets_only_exact_stock_modules(self):
+        self.fixture()
+        self.manifest.write_text(json.dumps({**self.info, 'version':agent.CLOUDCLI_VERSION}))
+        with patch.object(agent,'cloudcli_build',return_value='stock'):
+            self.assertEqual(agent.managed_cloudcli_upgrade(self.entry), (agent.CLOUDCLI_VERSION,3011))
+        for build in ('fork','unknown'):
+            with patch.object(agent,'cloudcli_build',return_value=build):
+                self.assertIsNone(agent.managed_cloudcli_upgrade(self.entry))
+        self.assertFalse(self.commands)
+
+    def test_corrupt_patch_and_unverified_output_block_promotion(self):
+        data=(REMOTE/'cloudcli-fork.patch').read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(),agent.CLOUDCLI_PATCH_SHA256)
+        (self.root/'cloudcli-fork.patch').write_bytes(data+b' ')
+        with (patch.object(agent,'__file__',str(self.root/'agent.py')),
+              patch.object(agent,'run') as runner, patch.object(agent,'cloudcli_build',return_value='stock')):
+            with self.assertRaisesRegex(agent.OperationError,'校验失败'):
+                agent.apply_cloudcli_patch(self.root)
+            runner.assert_not_called()
+            (self.root/'cloudcli-fork.patch').write_bytes(data)
+            with self.assertRaisesRegex(agent.OperationError,'校验失败'):
+                agent.apply_cloudcli_patch(self.root)
+            runner.assert_called_once()
+
+    def test_locked_install_and_repair_patch_only_the_supported_version(self):
+        node=self.root/'node/bin'
+        node.mkdir(parents=True)
+        (node/'npm').touch()
+        for version in (agent.CLOUDCLI_VERSION,'2.0.0'):
+            cloud=self.root/version
+            app=cloud/agent.CLOUDCLI_PACKAGE
+            app.mkdir(parents=True)
+            info={'name':'@cloudcli-ai/cloudcli','version':version}
+            (app/'package.json').write_text(json.dumps(info))
+            (cloud/'package.json').write_text('{}')
+            lock={'packages':{str(agent.CLOUDCLI_PACKAGE):dict(info,integrity='sha512-test',
+                  resolved='https://registry.npmjs.org/example')}}
+            (cloud/'package-lock.json').write_text(json.dumps(lock))
+            with (patch.object(agent,'API_DIRECTORY',self.root/'api'),patch.object(agent,'run'),
+                  patch.object(agent,'ensure_outbound_route'),patch.object(agent,'apply_cloudcli_patch') as apply):
+                agent.install_locked_cloudcli(cloud)
+                repair=self.root/('repair-'+version)
+                (repair/agent.CLOUDCLI_PACKAGE).mkdir(parents=True)
+                (repair/agent.CLOUDCLI_PACKAGE/'package.json').write_text(json.dumps(info))
+                agent.stage_cloudcli_repair(cloud,repair)
+                self.assertEqual(apply.call_count,2 if version==agent.CLOUDCLI_VERSION else 0)
+
     def test_external_custom_equal_or_newer_servers_are_not_replaced(self):
         self.fixture()
         for version in (agent.CLOUDCLI_VERSION, '1.37.102', '2.0.0'):
@@ -187,7 +234,7 @@ class Deployment(unittest.TestCase):
         self.fixture()
         modules = self.root/'modules'
         modules.mkdir()
-        for name in ('agent.py', 'network.py', 'socks_egress.py', 'cloudcli-lock.json.gz',
+        for name in ('agent.py', 'network.py', 'socks_egress.py', 'cloudcli-lock.json.gz', 'cloudcli-fork.patch',
                      'gateway_web.py', 'gateway_firewall.py', 'browser-bridge.js', 'usage-plugins.zip'):
             (modules/name).write_bytes(b'test')
         state = self.root/'state'
@@ -215,6 +262,7 @@ class Deployment(unittest.TestCase):
             job = agent.start_job({'op':'safe_code_api_repair','options':options})
             folder = state/'jobs'/job['jobId']
             self.assertEqual((folder/'cloudcli-lock.json.gz').exists(), updating)
+            self.assertEqual((folder/'cloudcli-fork.patch').exists(), updating)
             for name in ('gateway_web.py', 'gateway_firewall.py', 'browser-bridge.js', 'usage-plugins.zip'):
                 self.assertEqual((folder/name).read_bytes(), b'test')
             request = json.loads((folder/'request.json').read_text())
@@ -224,6 +272,10 @@ class Deployment(unittest.TestCase):
             ensure_usage.assert_called_once_with()
             ensure_usage.reset_mock()
 
+        job = agent.start_job({'op':'safe_code_api_repair','options':{'action':'repair','reinstallCloudCLI':True}})
+        folder = state/'jobs'/job['jobId']
+        self.assertEqual((folder/'cloudcli-fork.patch').read_bytes(), b'test')
+        self.assertFalse((folder/'cloudcli-lock.json.gz').exists())
         job = agent.start_job({'op':'safe_code_api_repair','options':{'action':'cleanup'}})
         self.assertEqual((state/'jobs'/job['jobId']/'gateway_firewall.py').read_bytes(), b'test')
 

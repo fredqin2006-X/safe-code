@@ -45,6 +45,20 @@ CLOUDCLI_PACKAGE=Path('node_modules/@cloudcli-ai/cloudcli')
 CLOUDCLI_ENTRYPOINT=CLOUDCLI_PACKAGE/'dist-server/server/index.js'
 CLOUDCLI_VERSION='1.37.13'
 CLOUDCLI_LOCK_SHA256='65cf80bbdc0a275aa3e3efa6bf143667c615f57bcaefbd9f78d8b56616e0b3ab'
+CLOUDCLI_PATCH_SHA256='189e15eff205203f548fba10400e7a2ade3d680b2ad22b805a3a8089878ce39e'
+CLOUDCLI_MODULES=CLOUDCLI_PACKAGE/'dist-server/server/modules'
+# npm 1.37.13 and the corresponding tested fork, respectively.
+CLOUDCLI_DIGESTS={
+    'providers/list/claude/claude-runtime.provider.js':(
+        'fdbaf389b97a42472834c8d79bb331676eb61fcd55a4319ac356de9940747143',
+        '84624cc405b788d565667ccc0efacaf3f1867641c2aca8de067663a0e580d5c5'),
+    'providers/services/sessions.service.js':(
+        'a45ed0e5229c704fd883c3d3b7ed7314dab51c6ca0bcd384ca468f68f17b0bda',
+        '3aa4ca8f66f397bf1d1102c006e503e39913890826e9123263c5a17b0c948f67'),
+    'websocket/services/chat-websocket.service.js':(
+        '3008cb061f457402e9b0752177b7fbb597e8c230353d6a5b00cb246668047add',
+        'b7c6c4d5f3006d6ef98e6363d1ae9e4a7ffcf617ed3a6f006b92896f2fbf7811'),
+}
 CODEX_VERSION='0.177.3'
 # Official @openai/codex platform tarballs. Keep the executable independent of Node on the workspace PATH.
 CODEX_RELEASES={
@@ -2175,6 +2189,8 @@ def stage_cloudcli_release(staged):
         install_locked_cloudcli(staged)
         if not (staged/CLOUDCLI_ENTRYPOINT).is_file() or not (staged/CLOUDCLI_PACKAGE/'dist-server/server/modules/providers/list/codex/codex-cli.js').is_file():
             raise RuntimeError()
+    except OperationError:
+        raise
     except (OSError,RuntimeError,ValueError,subprocess.SubprocessError):
         raise RuntimeError('准备 CloudCLI '+CLOUDCLI_VERSION+' 失败。请检查 npm 官方源连接、磁盘空间和 Node.js 后重试。') from None
 
@@ -2219,6 +2235,35 @@ def install_locked_cloudcli(staged):
     current=json.loads((staged/package/'package.json').read_text())
     if current.get('name')!='@cloudcli-ai/cloudcli' or current.get('version')!=version:
         raise RuntimeError('CloudCLI 官方软件包版本与锁定清单不一致。')
+    if version==CLOUDCLI_VERSION:
+        apply_cloudcli_patch(staged)
+
+def cloudcli_build(app):
+    modules=app/CLOUDCLI_MODULES
+    builds=set()
+    for name,(stock,patched) in CLOUDCLI_DIGESTS.items():
+        path=modules/name
+        if not path.is_file() or path.resolve()!=path or path.stat().st_size>2*1024*1024:
+            return 'unknown'
+        digest=hashlib.sha256(path.read_bytes()).hexdigest()
+        builds.add('stock' if digest==stock else 'fork' if digest==patched else 'unknown')
+    return builds.pop() if len(builds)==1 else 'unknown'
+
+def apply_cloudcli_patch(staged):
+    # Only called after npm ci, before any live program or service is changed.
+    try:
+        data=Path(__file__).with_name('cloudcli-fork.patch').read_bytes()
+        if hashlib.sha256(data).hexdigest()!=CLOUDCLI_PATCH_SHA256 or cloudcli_build(staged)!='stock':
+            raise ValueError()
+        modules=staged/CLOUDCLI_MODULES
+        run(['/usr/bin/git','-C',str(modules),'apply','--whitespace=nowarn','-'],
+            stdin=data.decode('utf-8'),env={'PATH':'/usr/bin:/bin','GIT_CEILING_DIRECTORIES':str(modules.parent)},
+            timeout=15)
+        if cloudcli_build(staged)!='fork':
+            raise ValueError()
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError):
+        raise OperationError('operation_failed','CloudCLI 定制补丁或程序文件校验失败，未切换服务。请检查 Git 和客户端安装包。') from None
+    log('已验证 CloudCLI '+CLOUDCLI_VERSION+' 定制版。')
 
 def stage_gateway_configurator(source, directory, work_python):
     directory.chmod(0o755)
@@ -2512,7 +2557,12 @@ def managed_cloudcli_upgrade(entry, *, quiet=False):
             raise ValueError()
     except (ValueError,TypeError,KeyError):
         raise RuntimeError('无法识别受管 CloudCLI 版本，请先检查 CloudCLI 安装。') from None
-    if tuple(map(int,version.split('.')))>=tuple(map(int,CLOUDCLI_VERSION.split('.'))):
+    if version==CLOUDCLI_VERSION:
+        build=cloudcli_build(app)
+        if build!='stock':
+            if build=='unknown' and not quiet:log('已保留无法识别的同版本 CloudCLI 文件。')
+            return None
+    elif tuple(map(int,version.split('.')))>=tuple(map(int,CLOUDCLI_VERSION.split('.'))):
         return None
     managed_service(CLOUD_UNIT,workspace,entry.pw_name,f'{NODE_ROOT}/bin/node {app/CLOUDCLI_ENTRYPOINT}')
     def setting(name):
@@ -2568,7 +2618,7 @@ def gateway_cloudcli_update(entry,configure,command,rollback_config):
             yield False
             return
         previous,port=plan
-        log(f'正在准备 CloudCLI {previous} → {CLOUDCLI_VERSION}，原服务继续运行…')
+        log(f'正在准备 CloudCLI {previous} → {CLOUDCLI_VERSION} 定制版，原服务继续运行…')
         check_cloudcli_change(configure,port)
         stage=Path(tempfile.mkdtemp(prefix='.cloudcli-upgrade-',dir=app.parent))
         stage_cloudcli_release(stage/'new')
@@ -2591,7 +2641,7 @@ def gateway_cloudcli_update(entry,configure,command,rollback_config):
         check_cloudcli_change(configure,port,upgraded=True)
         yielded=True
         yield True
-        log('CloudCLI 已升级至 '+CLOUDCLI_VERSION+'，网关接入检查通过。')
+        log('CloudCLI 已升级至 '+CLOUDCLI_VERSION+' 定制版，网关接入检查通过。')
     except BaseException as error:
         try:
             if swapped:
@@ -3179,6 +3229,8 @@ def start_job(request):
             modules.extend(['gateway_web.py','browser-bridge.js','usage-plugins.zip'])
     if operation=='cloud' or (operation=='safe_code_api_repair' and request.get('options',{}).get('updateManagedCloudCLI')):
         modules.append('cloudcli-lock.json.gz')
+    if 'cloudcli-lock.json.gz' in modules or (operation=='safe_code_api_repair' and request.get('options',{}).get('reinstallCloudCLI')):
+        modules.append('cloudcli-fork.patch')
     for name in modules:
         shutil.copy2(Path(__file__).parent/name,directory/name);(directory/name).chmod(0o600)
     write(directory/'output.log','',0o600)

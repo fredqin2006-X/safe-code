@@ -13,7 +13,9 @@ Safe Code 自有源码采用 MIT 许可证。下列依赖保留其原有许可�
 
 WebView2 Runtime 是 Microsoft 运行环境，不包含在源码仓库或便携包中。Windows 单 EXE 离线安装包附带微软官方签名的 Evergreen Standalone Installer，按微软 WebView2 再分发方式安装；其许可仍由 Microsoft 提供。远程桌面使用 Windows 自带的 Microsoft RDP Client Control，不重新分发 Windows 系统组件。
 
-Ubuntu、XFCE、xrdp、Fcitx5、Google Chrome、Node.js、davfs2、nftables 和 CloudCLI 在用户明确部署时从各自官方源安装，不作为本项目自有源码或便携包组件重新打包；其许可证和账户条款由原厂提供。特别是 Google Chrome、Claude Code 的使用许可不由本项目的 MIT 许可证替代。
+Ubuntu、XFCE、xrdp、Fcitx5、Google Chrome、Node.js、davfs2 和 nftables 在用户明确部署时从各自官方源安装，其许可证和账户条款由原厂提供。特别是 Google Chrome、Claude Code 的使用许可不由本项目的 MIT 许可证替代。
+
+CloudCLI 1.37.13 从 npm 官方源安装。2026-12-20 发布的 Windows 定制版附带 CloudCLI 续接、插话、停止和上下文补丁，按 AGPL-3.0-or-later 提供。[上游源码](https://github.com/siteboon/claudecodeui/tree/438cdbe6f30e29e7c877f4b5a97a09882f975d77) 对应 npm 的 gitHead。安装包 `licenses/` 和仓库 `third_party/` 包含 `cloudcli-AGPL-3.0.txt` 与 `cloudcli-1.37.13-source.patch`。在该提交上运行 `git apply` 应用源码补丁，安装锁定依赖，使用 `tsc -p server/tsconfig.json --sourceMap false` 和 `tsc-alias -p server/tsconfig.json` 构建。通过网络向其他用户提供修改版服务时，应一并向用户提供对应源代码的获取方式。
 
 Net.Coffee 为可选 IP 情报来源，评分不是 Anthropic 官方结论。VPS 推荐入口保留 `sponsored` 链接属性，QQ 与 GitHub 入口不带该属性。
 

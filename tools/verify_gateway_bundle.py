@@ -20,7 +20,7 @@ def verify_gateway_bundle(pages, core):
         if (root / 'tools' / 'desktop-api' / name).read_bytes() not in bundle:
             raise ValueError(f'网关后端组件未正确内嵌：{name}')
     for name in ('agent.py', 'codex_login.py', 'gateway_web.py', 'gateway_firewall.py', 'browser-bridge.js', 'cloudcli-lock.json',
-                 'desktop_gateway.py', 'codex_bridge.zip', 'usage-plugins.zip'):
+                 'desktop_gateway.py', 'codex_bridge.zip', 'usage-plugins.zip', 'cloudcli-fork.patch'):
         if (f'SafeCode.Core.Remote.{name}'.encode() not in bundle or
                 (root / 'src' / 'SafeCode.Core' / 'Remote' / name).read_bytes() not in bundle):
             raise ValueError(f'部署组件未正确内嵌，请重新编译客户端。缺少 {name}')

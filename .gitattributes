@@ -1,2 +1,4 @@
 
 third_party/usage-plugins/** -text
+src/SafeCode.Core/Remote/cloudcli-fork.patch -text -whitespace
+third_party/cloudcli-1.37.13-source.patch -text -whitespace
