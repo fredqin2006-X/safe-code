@@ -50,5 +50,5 @@
 ---
 
 <p align="center">
-  <a href="docs/WINDOWS.md">使用说明</a> · <a href="https://qm.qq.com/q/1gvPmq8Vps">QQ群（2000人）</a> · <a href="https://www.rainyun.com/Agentom_">VPS 推荐</a>
+  <a href="docs/WINDOWS.md">使用说明</a> · <a href="https://qm.qq.com/q/1gvPmq8Vps">QQ群（2000人）</a> · <a href="https://vps.safecode.dpdns.org/go">VPS 推荐</a>
 </p>

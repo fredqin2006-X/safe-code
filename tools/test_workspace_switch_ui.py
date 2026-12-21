@@ -8,7 +8,7 @@ from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT_LINKS = {
-    'VPS 推荐': 'https://www.rainyun.com/Agentom_',
+    'VPS 推荐': 'https://vps.safecode.dpdns.org/go',
     'QQ 群': 'https://qm.qq.com/q/Bzd5aqxW36',
     'GitHub': 'https://github.com/Muchuaner/safe-code',
 }
