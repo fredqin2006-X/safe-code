@@ -170,12 +170,30 @@ class Deployment(unittest.TestCase):
     def test_cloudcli_patch_targets_only_exact_stock_modules(self):
         self.fixture()
         self.manifest.write_text(json.dumps({**self.info, 'version':agent.CLOUDCLI_VERSION}))
-        with patch.object(agent,'cloudcli_build',return_value='stock'):
-            self.assertEqual(agent.managed_cloudcli_upgrade(self.entry), (agent.CLOUDCLI_VERSION,3011))
+        for build in ('stock','fork-0.5.5.3'):
+            with patch.object(agent,'cloudcli_build',return_value=build):
+                self.assertEqual(agent.managed_cloudcli_upgrade(self.entry), (agent.CLOUDCLI_VERSION,3011))
         for build in ('fork','unknown'):
             with patch.object(agent,'cloudcli_build',return_value=build):
                 self.assertIsNone(agent.managed_cloudcli_upgrade(self.entry))
         self.assertFalse(self.commands)
+
+    def test_previous_fork_requires_the_exact_three_patched_modules_and_stock_catalog(self):
+        modules=self.root/agent.CLOUDCLI_MODULES
+        digests={name:tuple(hashlib.sha256((name+suffix).encode()).hexdigest()
+                            for suffix in ('stock','fork')) for name in agent.CLOUDCLI_DIGESTS}
+        with patch.object(agent,'CLOUDCLI_DIGESTS',digests):
+            for name in digests:
+                (modules/name).parent.mkdir(parents=True,exist_ok=True)
+                (modules/name).write_text(name+('stock' if name==agent.CLOUDCLI_CATALOG else 'fork'))
+            self.assertEqual(agent.cloudcli_build(self.root),'fork-0.5.5.3')
+            (modules/agent.CLOUDCLI_CATALOG).write_text('custom')
+            self.assertEqual(agent.cloudcli_build(self.root),'unknown')
+            (modules/agent.CLOUDCLI_CATALOG).write_text(agent.CLOUDCLI_CATALOG+'fork')
+            self.assertEqual(agent.cloudcli_build(self.root),'fork')
+            other=next(name for name in digests if name!=agent.CLOUDCLI_CATALOG)
+            (modules/other).write_text(other+'stock')
+            self.assertEqual(agent.cloudcli_build(self.root),'unknown')
 
     def test_corrupt_patch_and_unverified_output_block_promotion(self):
         data=(REMOTE/'cloudcli-fork.patch').read_bytes()

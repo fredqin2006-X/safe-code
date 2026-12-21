@@ -9,7 +9,8 @@ import tarfile
 import tempfile
 
 REMOTE = Path(__file__).resolve().parents[1]/'src/SafeCode.Core/Remote'
-FILES = ('providers/list/claude/claude-runtime.provider.js',
+FILES = ('providers/list/claude/claude-models.provider.js',
+         'providers/list/claude/claude-runtime.provider.js',
          'providers/services/sessions.service.js',
          'websocket/services/chat-websocket.service.js')
 
@@ -36,7 +37,7 @@ def main():
                                '--no-ext-diff', '--no-prefix', '--', 'stock', 'fork'],
                               cwd=directory, stdout=subprocess.PIPE)
         if diff.returncode != 1 or diff.stdout.count(b'diff --git ') != len(FILES):
-            raise SystemExit('Expected exactly three modified modules')
+            raise SystemExit(f'Expected exactly {len(FILES)} modified modules')
         (REMOTE/'cloudcli-fork.patch').write_bytes(diff.stdout)
         print('patch', hashlib.sha256(diff.stdout).hexdigest())
 

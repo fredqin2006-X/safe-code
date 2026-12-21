@@ -1840,10 +1840,14 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
         // Check this Key's selectable IDs, never the global catalog or translated labels.
         // Alias-only Keys must retain their original choices, including 1M and Opus Plan.
         var pinned=new HashSet<string>(StringComparer.Ordinal);
+        var versions=new HashSet<string>(StringComparer.Ordinal);
         foreach(var row in catalog)
             if((string?)row?["id"] is {} id && ModelId.IsMatch(id) &&
                (bool?)row?["auto_mode_classifier"]!=true && PinnedClaudeId.Match(id) is {Success:true} match)
+            {
                 pinned.Add(match.Groups[1].Value);
+                versions.Add(id);
+            }
 
         var models=new JsonArray();string? classifier=null,historyFallback=null;
         foreach(var m in catalog)
@@ -1853,14 +1857,20 @@ internal sealed class DesktopKeyAccess(string dataDirectory, Func<byte[],byte[]>
             var family=id switch { "opus[1m]" or "opusplan"=>"opus", "sonnet[1m]"=>"sonnet", _=>id };
             string? alias=(string?)m?["desktop_model_id"];
             var name=alias!=null&&ModelId.IsMatch(alias)?alias:id;
+            // Older gateways can resolve 5.6 before adding its pin. Keep the authorized
+            // family route and label it as automatic, never invent an allowed model ID.
+            var resolved=(string?)m?["behaves_as"];
+            bool automatic56=id is ("opus" or "sonnet") && name=="safecode-cloudcli-"+id &&
+                resolved=="claude-"+id+"-5-6" && !versions.Contains(resolved);
             // Desktop rejects the two CloudCLI automatic selectors as model IDs.
             // Keep the old first route for imports with no recorded model.
-            if(pinned.Contains(family) || (pinned.Count>0 && id is ("default" or "best") && name=="safecode-cloudcli-"+id))
+            if((pinned.Contains(family) && !automatic56) || (pinned.Count>0 && id is ("default" or "best") && name=="safecode-cloudcli-"+id))
             {
                 if(models.Count==0)historyFallback??=name;
                 continue;
             }
             string label=(string?)m?["display_name"]??id;
+            if(automatic56)label=id=="opus"?"Opus 5.6 (自动)":"Sonnet 5.6 (自动)";
             var entry=new JsonObject{["name"]=name,["labelOverride"]=label};
             foreach(var (src,dst) in new[]{("supports_1m","supports1m"),("prefer_1m","prefer1m"),("anthropic_family_tier","anthropicFamilyTier"),("is_family_default","isFamilyDefault"),("behaves_as","behavesAs")})
                 if(m?[src] is {} value)entry[dst]=value.DeepClone();

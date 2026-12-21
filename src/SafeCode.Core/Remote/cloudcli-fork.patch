@@ -1,3 +1,49 @@
+diff --git stock/providers/list/claude/claude-models.provider.js fork/providers/list/claude/claude-models.provider.js
+index 44ba4a2..86dae18 100644
+--- stock/providers/list/claude/claude-models.provider.js
++++ fork/providers/list/claude/claude-models.provider.js
+@@ -55,10 +55,16 @@ const CLAUDE_PINNED_MODEL_OPTIONS = [
+         description: 'Pinned to Fable 5.',
+         effort: buildPinnedModelEffort('high', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
+     },
++    {
++        value: 'claude-opus-5-6',
++        label: 'Opus 5.6',
++        description: 'Pinned to Opus 5.6.',
++        effort: buildPinnedModelEffort('medium', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
++    },
+     {
+         value: 'claude-opus-5-5',
+         label: 'Opus 5.5',
+-        description: 'Pinned to Opus 5.5, the current Opus release.',
++        description: 'Pinned to Opus 5.5.',
+         effort: buildPinnedModelEffort('medium', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
+     },
+     {
+@@ -85,10 +91,16 @@ const CLAUDE_PINNED_MODEL_OPTIONS = [
+         description: 'Pinned to Opus 4.6.',
+         effort: buildPinnedModelEffort('high', EFFORT_LEVELS_WITHOUT_XHIGH, { ultracode: false }),
+     },
++    {
++        value: 'claude-sonnet-5-6',
++        label: 'Sonnet 5.6',
++        description: 'Pinned to Sonnet 5.6.',
++        effort: buildPinnedModelEffort('medium', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
++    },
+     {
+         value: 'claude-sonnet-5-5',
+         label: 'Sonnet 5.5',
+-        description: 'Pinned to Sonnet 5.5, the current Sonnet release.',
++        description: 'Pinned to Sonnet 5.5.',
+         effort: buildPinnedModelEffort('medium', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
+     },
+     {
+@@ -473,4 +485,3 @@ export class ClaudeProviderModels {
+         return buildDefaultProviderCurrentActiveModel(await this.getSupportedModels());
+     }
+ }
+-//# sourceMappingURL=claude-models.provider.js.map
+\ No newline at end of file
 diff --git stock/providers/list/claude/claude-runtime.provider.js fork/providers/list/claude/claude-runtime.provider.js
 index b9ed381..8ed4d9f 100644
 --- stock/providers/list/claude/claude-runtime.provider.js

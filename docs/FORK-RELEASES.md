@@ -10,6 +10,8 @@ Build from a source checkout. Keep installed configuration, history, credentials
 
 ## CloudCLI 1.37.13
 
-Safe Code 0.5.5.3 includes a deployment diff and the matching AGPL source patch. See `third_party/THIRD_PARTY_NOTICES.md` for the upstream commit and build instructions. Run `python tools/build_cloudcli_patch.py <npm-tarball> <dist-server.next/server/modules>` to regenerate the runtime diff. Review the printed stock, patched and diff hashes against `agent.py` and test the patched package before releasing.
+Safe Code 0.5.5.4 includes a deployment diff and the matching AGPL source patch. See `third_party/THIRD_PARTY_NOTICES.md` for the upstream commit and build instructions. Run `python tools/build_cloudcli_patch.py <npm-tarball> <dist-server.next/server/modules>` to regenerate the runtime diff. Review the printed stock, patched and diff hashes against `agent.py` and test the patched package before releasing.
 
-New installs and managed upgrades patch the staged npm files before activation. A managed stock installation at the same version is eligible for a gateway update. Already patched, unknown same-version, newer and external installations are left alone by automatic upgrades. Explicit reinstall uses the existing lock and applies the patch only to 1.37.13.
+New installs and managed upgrades patch the staged npm files before activation. Managed stock installations and the exact 0.5.5.3 fork at the same version are eligible for a gateway update. Current, unknown same-version, newer and external installations are left alone by automatic upgrades. Explicit reinstall uses the existing lock and applies the patch only to 1.37.13.
+
+The 0.5.5.4 gateway package adds Opus 5.6 and Sonnet 5.6 pins and usage estimates. Existing servers need a managed update for these changes. With older gateways the desktop picker can display an automatic family route when the gateway identifies it as 5.6 and the key has no matching pin. The automatic route follows the account default for that family.

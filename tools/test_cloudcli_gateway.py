@@ -2279,6 +2279,28 @@ class CloudCLIGatewayTests(unittest.TestCase):
                          [('haiku', 'Haiku'), ('sonnet', 'Sonnet Latest')])
         self.assertEqual(len(self.cloud.model_requests), 2)
 
+    def test_claude_56_pins_preserve_version_effort_and_key_permissions(self):
+        self.use_automatic_models(web_catalog=True)
+        pins = ['claude-opus-5-6', 'claude-sonnet-5-6']
+        levels = ['low', 'medium', 'high', 'xhigh', 'max']
+        self.cloud.model_options = [
+            {'value': model, 'effort': {'values': [{'value': level} for level in levels]}}
+            for model in ['opus', 'sonnet', *pins, 'claude-opus-5-5', 'claude-sonnet-5-5']]
+        self.native_catalog.return_value = gateway.model_catalog([
+            {'value': model.split('-')[1], 'resolvedModel': model} for model in pins
+        ], self.home, include_options=True)
+        with patch.object(gateway, '_native_catalog_expires', 0.0), patch.object(gateway, '_native_catalog_options', {}):
+            for model in pins:
+                catalog = self.manager.cloudcli.catalog([model], web_desktop=True)
+                self.assertEqual([row['id'] for row in catalog['data']], [model])
+                self.assertEqual(catalog['data'][0]['supported_effort_levels'], levels)
+                status, _ = self.request(conversation('Fixture '+model, model=model,
+                                         output_config={'effort': 'xhigh'}), session=str(uuid.uuid4()))
+                self.assertEqual(status, 200)
+                task = self.cloud.requests[-1][2]
+                self.assertEqual((task['model'], task['effort']), (model, 'xhigh'))
+        self.native_turn.assert_not_called()
+
     def test_extended_context_is_opt_in_and_keeps_existing_session_routing(self):
         opus = 'claude-opus-5-5'
         self.config['models'].append(opus)

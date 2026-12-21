@@ -43,6 +43,25 @@ internal static class MacSelfTest
             catalog.Add(new JsonObject { ["id"]=id });
         Check(["claude-opus-5-5","vendor/custom","claude-sonnet-latest","claude-opus-5",
             "claude-sonnet-5-5","claude-fable-5-2","claude-haiku-4-5-20251001"]);
+        foreach(var family in new[]{"opus","sonnet"})
+        {
+            var pin="claude-"+family+"-5-6";
+            var route="safecode-cloudcli-"+family;
+            var alias=new JsonObject { ["id"]=family,["desktop_model_id"]=route,["behaves_as"]=pin };
+            var legacy=new JsonArray(alias,new JsonObject { ["id"]="claude-"+family+"-5-5" });
+            var rows=DesktopKeyAccess.ReadModelCatalog(legacy).Models;
+            if(rows.Count!=2||(string?)rows[0]!["name"]!=route||
+               (string?)rows[0]!["labelOverride"]!=(family=="opus"?"Opus 5.6 (自动)":"Sonnet 5.6 (自动)"))
+                throw new Exception("5.6 alias did not preserve the authorized route.");
+            alias["behaves_as"]="claude-"+family+"-5-5";
+            if(DesktopKeyAccess.ReadModelCatalog(legacy).Models.Count!=1)
+                throw new Exception("Duplicate legacy alias.");
+            alias["behaves_as"]=pin;
+            legacy.Add(new JsonObject { ["id"]=pin,["supported_effort_levels"]=new JsonArray("medium","max") });
+            rows=DesktopKeyAccess.ReadModelCatalog(legacy).Models;
+            if(rows.Count!=2||(string?)rows[1]!["name"]!=pin||(string?)rows[1]!["maxEffort"]!="max")
+                throw new Exception("5.6 pin should replace its alias.");
+        }
         Console.WriteLine("DESKTOP_PICKER_FILTERS_ONLY_VERSIONED_FAMILIES_OK");
     }
 

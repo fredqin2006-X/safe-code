@@ -524,6 +524,14 @@ class SafeCodeApiTest(unittest.TestCase):
                 canceled.set()
                 queue.wake()
 
+    def test_claude_56_prices_include_cache_and_hour_writes(self):
+        for model, rates in {'claude-opus-5-6': (4000, 20000, 200, 5000),
+                             'claude-sonnet-5-6': (2000, 10000, 100, 2500)}.items():
+            for i, rate in enumerate(rates):
+                self.assertEqual(estimate(model, [int(j == i) for j in range(4)]), (rate, 0))
+            self.assertEqual(estimate(model+'[1m]', [0, 0, 0, 1], one_hour_writes=1), (rates[0]*2, 0))
+            self.assertEqual(estimate(model+'-unknown', [1, 1, 1, 1]), (0, 4))
+
     def test_gpt_standard_prices_and_context_boundary(self):
         for slug, rates in {
             '6.3-astra': (8000, 40000, 400, 10000), '6.2-astra': (8000, 40000, 400, 10000),

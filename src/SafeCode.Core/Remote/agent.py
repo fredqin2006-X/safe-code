@@ -45,10 +45,14 @@ CLOUDCLI_PACKAGE=Path('node_modules/@cloudcli-ai/cloudcli')
 CLOUDCLI_ENTRYPOINT=CLOUDCLI_PACKAGE/'dist-server/server/index.js'
 CLOUDCLI_VERSION='1.37.13'
 CLOUDCLI_LOCK_SHA256='65cf80bbdc0a275aa3e3efa6bf143667c615f57bcaefbd9f78d8b56616e0b3ab'
-CLOUDCLI_PATCH_SHA256='189e15eff205203f548fba10400e7a2ade3d680b2ad22b805a3a8089878ce39e'
+CLOUDCLI_PATCH_SHA256='b45d5b9f2f8b55998699231ce468962b1f20b2157173ff7dbd02129fc455c87b'
 CLOUDCLI_MODULES=CLOUDCLI_PACKAGE/'dist-server/server/modules'
+CLOUDCLI_CATALOG='providers/list/claude/claude-models.provider.js'
 # npm 1.37.13 and the corresponding tested fork, respectively.
 CLOUDCLI_DIGESTS={
+    CLOUDCLI_CATALOG:(
+        '4fbe81047868de9a615ef098c5ab97922cd07086fe722cb11afb363aaf3e93ba',
+        '294bf14342090433dbb4667519c889a071382bbe8d4c5df3f565aae9db654a24'),
     'providers/list/claude/claude-runtime.provider.js':(
         'fdbaf389b97a42472834c8d79bb331676eb61fcd55a4319ac356de9940747143',
         '84624cc405b788d565667ccc0efacaf3f1867641c2aca8de067663a0e580d5c5'),
@@ -2240,14 +2244,19 @@ def install_locked_cloudcli(staged):
 
 def cloudcli_build(app):
     modules=app/CLOUDCLI_MODULES
-    builds=set()
+    builds={}
     for name,(stock,patched) in CLOUDCLI_DIGESTS.items():
         path=modules/name
         if not path.is_file() or path.resolve()!=path or path.stat().st_size>2*1024*1024:
             return 'unknown'
         digest=hashlib.sha256(path.read_bytes()).hexdigest()
-        builds.add('stock' if digest==stock else 'fork' if digest==patched else 'unknown')
-    return builds.pop() if len(builds)==1 else 'unknown'
+        builds[name]='stock' if digest==stock else 'fork' if digest==patched else 'unknown'
+    # 0.5.5.3 patched the three runtime modules but shipped the stock catalog.
+    if builds[CLOUDCLI_CATALOG]=='stock' and all(
+            kind=='fork' for name,kind in builds.items() if name!=CLOUDCLI_CATALOG):
+        return 'fork-0.5.5.3'
+    kinds=set(builds.values())
+    return kinds.pop() if len(kinds)==1 else 'unknown'
 
 def apply_cloudcli_patch(staged):
     # Only called after npm ci, before any live program or service is changed.
@@ -2559,7 +2568,7 @@ def managed_cloudcli_upgrade(entry, *, quiet=False):
         raise RuntimeError('无法识别受管 CloudCLI 版本，请先检查 CloudCLI 安装。') from None
     if version==CLOUDCLI_VERSION:
         build=cloudcli_build(app)
-        if build!='stock':
+        if build not in ('stock','fork-0.5.5.3'):
             if build=='unknown' and not quiet:log('已保留无法识别的同版本 CloudCLI 文件。')
             return None
     elif tuple(map(int,version.split('.')))>=tuple(map(int,CLOUDCLI_VERSION.split('.'))):

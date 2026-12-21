@@ -1,3 +1,43 @@
+diff --git a/server/modules/providers/list/claude/claude-models.provider.ts b/server/modules/providers/list/claude/claude-models.provider.ts
+index 59d1681..a14afdd 100644
+--- a/server/modules/providers/list/claude/claude-models.provider.ts
++++ b/server/modules/providers/list/claude/claude-models.provider.ts
+@@ -79,10 +79,16 @@ const CLAUDE_PINNED_MODEL_OPTIONS: ProviderModelOption[] = [
+     description: 'Pinned to Fable 5.',
+     effort: buildPinnedModelEffort('high', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
+   },
++  {
++    value: 'claude-opus-5-6',
++    label: 'Opus 5.6',
++    description: 'Pinned to Opus 5.6.',
++    effort: buildPinnedModelEffort('medium', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
++  },
+   {
+     value: 'claude-opus-5-5',
+     label: 'Opus 5.5',
+-    description: 'Pinned to Opus 5.5, the current Opus release.',
++    description: 'Pinned to Opus 5.5.',
+     effort: buildPinnedModelEffort('medium', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
+   },
+   {
+@@ -109,10 +115,16 @@ const CLAUDE_PINNED_MODEL_OPTIONS: ProviderModelOption[] = [
+     description: 'Pinned to Opus 4.6.',
+     effort: buildPinnedModelEffort('high', EFFORT_LEVELS_WITHOUT_XHIGH, { ultracode: false }),
+   },
++  {
++    value: 'claude-sonnet-5-6',
++    label: 'Sonnet 5.6',
++    description: 'Pinned to Sonnet 5.6.',
++    effort: buildPinnedModelEffort('medium', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
++  },
+   {
+     value: 'claude-sonnet-5-5',
+     label: 'Sonnet 5.5',
+-    description: 'Pinned to Sonnet 5.5, the current Sonnet release.',
++    description: 'Pinned to Sonnet 5.5.',
+     effort: buildPinnedModelEffort('medium', EFFORT_LEVELS_WITH_XHIGH, { ultracode: true }),
+   },
+   {
 diff --git a/server/modules/providers/list/claude/claude-runtime.provider.ts b/server/modules/providers/list/claude/claude-runtime.provider.ts
 index 94713eb..b11685b 100644
 --- a/server/modules/providers/list/claude/claude-runtime.provider.ts
@@ -421,6 +461,35 @@ index 15a6f6a..5d55c8d 100644
      // The reading itself is still the last request's prompt, not the turn's bill.
      assert.equal(last.used, 42_512);
    });
+diff --git a/server/modules/providers/tests/claude-pinned-56.test.ts b/server/modules/providers/tests/claude-pinned-56.test.ts
+new file mode 100644
+index 0000000..99e2943
+--- /dev/null
++++ b/server/modules/providers/tests/claude-pinned-56.test.ts
+@@ -0,0 +1,23 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++
++import { CLAUDE_PREDEFINED_MODELS, findClaudeModelOption } from '@/modules/providers/list/claude/claude-models.provider.js';
++
++for (const name of ['Opus', 'Sonnet']) {
++  test(`${name} 5.6 has its own effort options and preserves the previous pin`, () => {
++    const family = name.toLowerCase();
++    const id = `claude-${family}-5-6`;
++    const previous = `claude-${family}-5-5`;
++    const ids = CLAUDE_PREDEFINED_MODELS.OPTIONS.map((option) => option.value);
++    assert.equal(ids.filter((value) => value === id).length, 1);
++    assert.ok(ids.indexOf(id) < ids.indexOf(previous));
++    assert.equal(findClaudeModelOption(family)?.value, family);
++    assert.equal(findClaudeModelOption(previous)?.label, `${name} 5.5`);
++    const model = findClaudeModelOption(id);
++    assert.equal(model?.label, `${name} 5.6`);
++    assert.equal(model?.effort?.default, 'medium');
++    assert.deepEqual(model?.effort?.values.map((level) => level.value),
++      ['low', 'medium', 'high', 'xhigh', 'max', 'ultracode']);
++    assert.notEqual(model?.effort, findClaudeModelOption(previous)?.effort);
++  });
++}
 diff --git a/server/modules/providers/tests/claude-runtime-hold.test.ts b/server/modules/providers/tests/claude-runtime-hold.test.ts
 index 968d2b7..92614f9 100644
 --- a/server/modules/providers/tests/claude-runtime-hold.test.ts
